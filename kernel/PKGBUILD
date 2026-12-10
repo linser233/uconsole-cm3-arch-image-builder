@@ -22,7 +22,10 @@ pkgrel=1
 # kernel tree ref: branch name or commit sha
 _srcbranch="${UCONSOLE_KERNEL_BRANCH:-rpi-7.1.y}"
 _srcref="${UCONSOLE_KERNEL_REF:-${_srcbranch}}"
-_srcname="linux-${_srcref//\//-}"
+# github archives unpack to <repo>-<ref>/, the downloaded file keeps its own name
+# (using the same name for both would make bsdtar extract into the tarball path)
+_srcfile="linux-${_srcref//\//-}.tar.gz"
+_srcname="rpi-linux-${_srcref//\//-}"
 
 _desc="uConsole(CM3) kernel package using RPi's fork"
 pkgdesc="The Linux Kernel and modules - ${_desc}"
@@ -45,7 +48,7 @@ options=(
   !debug
   !strip
 )
-source=("${_srcname}::https://github.com/ak-rex/rpi-linux/archive/${_srcref}.tar.gz"
+source=("${_srcfile}::https://github.com/ak-rex/rpi-linux/archive/${_srcref}.tar.gz"
         '90-linux-dtbs.hook')
 # the kernel snapshot is a moving branch, the workflow records the sha it built
 sha256sums=('SKIP'
@@ -80,6 +83,11 @@ _kcfg() {
 }
 
 prepare() {
+  if [ ! -d "${_srcname}" ]; then
+    echo "ERROR: ${_srcname} was not extracted, contents of \$srcdir:" >&2
+    ls -la >&2
+    return 1
+  fi
   cd "${_srcname}"
 
   # kernel release becomes <version>-<pkgrel>-<pkgname>, e.g. 7.1.0-1-uconsole-rpi64
