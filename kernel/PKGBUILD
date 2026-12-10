@@ -46,6 +46,7 @@ makedepends=(
   python
   tar
   xz
+  zstd
 )
 options=(
   !debug
@@ -205,18 +206,32 @@ package() {
   rm -f "${modulesdir}/build" "${modulesdir}/source"
 
   echo "Checking uConsole bits..."
+  # NOTE: bcm2711_defconfig sets CONFIG_MODULE_COMPRESS_XZ, so the installed
+  # modules are *.ko.xz - never match a bare *.ko here.
   local panel_ko=""
-  panel_ko=$(compgen -G "${modulesdir}/kernel/drivers/gpu/drm/panel/panel-cwu50.ko" | head -n 1)
+  local -a panel_decompress=()
+  panel_ko=$(compgen -G "${modulesdir}/kernel/drivers/gpu/drm/panel/panel-cwu50.ko*" | head -n 1)
   if [ -z "${panel_ko}" ]; then
     echo "ERROR: the uConsole panel driver is not in the package" >&2
+    ls -l "${modulesdir}/kernel/drivers/gpu/drm/panel/" >&2 || true
     return 1
   fi
   # the image builder relies on this parameter to force the init sequence for
   # the new panel, so a package without it must never be shipped silently
-  if ! grep -aq 'panel_ver' "${panel_ko}"; then
+  case "${panel_ko}" in
+    *.xz)  panel_decompress=(xz -dc "${panel_ko}") ;;
+    *.zst) panel_decompress=(zstd -dc "${panel_ko}") ;;
+    *.gz)  panel_decompress=(gzip -dc "${panel_ko}") ;;
+    *)     panel_decompress=(cat "${panel_ko}") ;;
+  esac
+  if ! "${panel_decompress[@]}" | grep -aq 'panel_ver'; then
     echo "ERROR: ${panel_ko} has no panel_ver parameter (did the driver patch apply?)" >&2
     return 1
   fi
+  # marker file for the image builder: it only has to look for its presence
+  # instead of decompressing the module
+  printf 'panel_ver supported by %s\n' "${panel_ko##*/}" \
+    | install -Dm644 /dev/stdin "${modulesdir}/uconsole-panelver"
   if ! compgen -G "${modulesdir}/dtb/overlays/clockworkpi-uconsole-*.dtbo" > /dev/null; then
     echo "ERROR: the clockworkpi-uconsole-*.dtbo overlays are not in the package" >&2
     return 1

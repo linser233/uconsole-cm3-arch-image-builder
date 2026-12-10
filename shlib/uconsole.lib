@@ -54,17 +54,17 @@ uc_kernel_pkg_overlay_kind() {
 
 uc_kernel_pkg_has_panel_ver() {
     # p1: kernel package file
-    # returns 0 when the packaged cwu50 module has the "panel_ver" parameter
+    # returns 0 when the packaged cwu50 driver has the "panel_ver" parameter
     # (i.e. it was built with kernel/panel-cwu50-panelver.py). Only such a
     # kernel can drive the v3 panel on the CM3, where the ID read over DSI
     # does not identify the panel.
+    #
+    # kernel/PKGBUILD writes /usr/lib/modules/<ver>/uconsole-panelver as a
+    # marker once it has verified the (xz compressed) module, so this does not
+    # have to decompress it here.
     local pkg=$1
-    local member=""
 
-    member=$(uc_kernel_pkg_member "${pkg}" 'kernel/drivers/gpu/drm/panel/panel-cwu50\.ko')
-    [ -n "${member}" ] || return 1
-
-    uc_tar -xOf "${pkg}" "${member}" 2> /dev/null | grep -aq 'panel_ver'
+    [ -n "$(uc_kernel_pkg_member "${pkg}" '/uconsole-panelver$')" ]
 }
 
 uc_kernel_pkg_panel_support() {

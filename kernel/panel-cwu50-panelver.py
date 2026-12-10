@@ -39,11 +39,14 @@ Usage (called from kernel/PKGBUILD prepare()):
 
     python panel-cwu50-panelver.py <path to panel-cwu50.c>
 
-The script is idempotent and fails loudly if the source no longer matches, so a
-moving upstream branch cannot silently produce a package without the parameter.
+Each edit is applied either by an exact match or, when upstream re-indented the
+file, by a whitespace tolerant regex. The script is idempotent and fails loudly
+if neither matches, so a moving upstream branch cannot silently produce a
+package without the parameter.
 """
 
 import pathlib
+import re
 import sys
 
 MARKER = "uconsole-panelver"
@@ -136,16 +139,40 @@ MODULE_PARM_DESC(power_off_case,
 HELPER_ANCHOR = "static int cwu50_prepare_cm3(struct cwu50 *ctx)\n"
 
 
-def replace_once(text, old, new, what):
-    count = text.count(old)
-    if count != 1:
+def flexible_pattern(old):
+    """Whitespace tolerant regex for `old` (same tokens, any indentation)."""
+    return r"[ \t]*" + r"\s+".join(re.escape(tok) for tok in old.split())
+
+
+def edit(text, old, new, what, mode="replace"):
+    """Apply one edit: exact match first, then whitespace tolerant.
+
+    mode="replace" -> new replaces the match
+    mode="append"  -> new is added after the match
+    mode="prepend" -> new is added before the match
+    """
+    if text.count(old) == 1:
+        if mode == "replace":
+            return text.replace(old, new, 1)
+        if mode == "append":
+            return text.replace(old, old + new, 1)
+        return text.replace(old, new + old, 1)
+
+    pattern = flexible_pattern(old)
+    matches = re.findall(pattern, text)
+    if len(matches) != 1:
         sys.exit(
-            "ERROR: cannot patch the cwu50 driver: expected exactly one match "
-            "for %s, found %d.\n"
+            "ERROR: cannot patch the cwu50 driver: %s matched %d times "
+            "(expected exactly 1).\n"
             "       The upstream source changed; update "
-            "kernel/panel-cwu50-panelver.py." % (what, count)
+            "kernel/panel-cwu50-panelver.py." % (what, len(matches))
         )
-    return text.replace(old, new, 1)
+
+    if mode == "replace":
+        return re.sub(pattern, lambda _m: new, text, count=1)
+    if mode == "append":
+        return re.sub(pattern, lambda m: m.group(0) + new, text, count=1)
+    return re.sub(pattern, lambda m: new + m.group(0), text, count=1)
 
 
 def main(argv):
@@ -162,13 +189,13 @@ def main(argv):
         print("panel-cwu50.c is already patched, nothing to do")
         return 0
 
-    text = replace_once(text, INCLUDE_OLD, INCLUDE_NEW, "#include <linux/delay.h>")
-    text = replace_once(text, PARAM_ANCHOR, PARAM_ANCHOR + PARAM_SNIPPET,
-                        "the power_off_case module parameter")
-    text = replace_once(text, HELPER_ANCHOR, HELPER_SNIPPET + HELPER_ANCHOR,
-                        "cwu50_prepare_cm3()")
-    text = replace_once(text, CM3_OLD, CM3_NEW, "the CM3 panel detection")
-    text = replace_once(text, CM45_OLD, CM45_NEW, "the CM4/CM5 panel detection")
+    text = edit(text, INCLUDE_OLD, INCLUDE_NEW, "#include <linux/delay.h>")
+    text = edit(text, PARAM_ANCHOR, PARAM_SNIPPET,
+                "the power_off_case module parameter", mode="append")
+    text = edit(text, HELPER_ANCHOR, HELPER_SNIPPET,
+                "cwu50_prepare_cm3()", mode="prepend")
+    text = edit(text, CM3_OLD, CM3_NEW, "the CM3 panel detection")
+    text = edit(text, CM45_OLD, CM45_NEW, "the CM4/CM5 panel detection")
 
     if "panel_ver" not in text or text.count("cwu50_detect_panel") != 3:
         sys.exit("ERROR: the patch did not apply as expected")

@@ -203,12 +203,15 @@ fi
 
 if [ -n "${_PANEL_FORCE_VER}" ]; then
     _PANEL_MODULE="${PANEL_DRIVER_MODULE:-panel-cwu50}"
-    _PANEL_KO=$(compgen -G "${_MOUNT_POINT}/usr/lib/modules/*/kernel/drivers/gpu/drm/panel/${_PANEL_MODULE}.ko" | head -n 1)
+    # kernel/PKGBUILD writes this marker only after it has verified that the
+    # (xz compressed) module really has the parameter, so no need to
+    # decompress anything here
+    _PANEL_MARKER=$(compgen -G "${_MOUNT_POINT}/usr/lib/modules/*/uconsole-panelver" | head -n 1)
 
     # An unknown module option makes modprobe fail, which would leave the
     # device with no display at all - so only write the option when the
-    # installed driver really has the parameter.
-    if [ -n "${_PANEL_KO}" ] && grep -aq 'panel_ver' "${_PANEL_KO}"; then
+    # installed kernel really has the parameter.
+    if [ -n "${_PANEL_MARKER}" ]; then
         printf "Forcing the panel init sequence: options %s panel_ver=%s\n" \
             "${_PANEL_MODULE}" "${_PANEL_FORCE_VER}"
         printf "# uConsole panel: %s\n# 1 = new init sequence (TXW500242B0-FPC-00), 0 = old (TXW500170B0-FPC-01)\noptions %s panel_ver=%s\n" \
@@ -216,9 +219,8 @@ if [ -n "${_PANEL_FORCE_VER}" ]; then
             | install -Dm644 /dev/stdin "${_MOUNT_POINT}/etc/modprobe.d/uconsole-panel.conf"
     else
         printf "\n"
-        printf "WARNING: %s is missing from the installed kernel package or has no\n" \
-            "${_PANEL_MODULE}.ko"
-        printf "         panel_ver parameter, not forcing the init sequence.\n"
+        printf "WARNING: the installed kernel has no uconsole-panelver marker, so it does\n"
+        printf "         not understand the panel_ver option; not forcing the sequence.\n"
         printf "         The kernel package was built without kernel/panel-cwu50-panelver.py,\n"
         printf "         so a v3 panel will probably stay garbled.\n"
         printf "\n"

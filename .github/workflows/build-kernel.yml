@@ -183,6 +183,11 @@ jobs:
             echo "package: ${PKG}"
             bsdtar -tf "${PKG}" | grep -q "dtb/overlays/clockworkpi-uconsole-cm3.dtbo"
             bsdtar -tf "${PKG}" | grep -Eq "kernel/drivers/gpu/drm/panel/panel-cwu50\.ko"
+            # written by package() only after the (xz compressed) module was
+            # checked for the panel_ver parameter; build-image needs it
+            marker=$(bsdtar -tf "${PKG}" | grep "uconsole-panelver$")
+            [ -n "${marker}" ] || { echo "ERROR: no uconsole-panelver marker" >&2; exit 1; }
+            bsdtar -xOf "${PKG}" "${marker}"
             dtbo=$(bsdtar -tf "${PKG}" | grep "dtb/overlays/clockworkpi-uconsole-cm3.dtbo")
             bsdtar -xOf "${PKG}" "${dtbo}" | grep -a -q "clockwork,cwu50-cm3"
             echo "OK: unified cwu50 driver + clockworkpi-uconsole-cm3 overlay present"
