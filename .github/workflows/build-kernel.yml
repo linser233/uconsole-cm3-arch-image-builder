@@ -63,30 +63,81 @@ jobs:
 
       - name: Bootstrap Arch Linux ARM rootfs
         run: |
+          set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ca-certificates curl xz-utils
           curl -fsSL -o /tmp/alarm.tar.gz \
             http://os.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz
           sudo mkdir -p /opt/alarm
           sudo tar -xzf /tmp/alarm.tar.gz -C /opt/alarm
-          sudo cp /etc/resolv.conf /opt/alarm/etc/resolv.conf
           for d in dev dev/pts proc sys; do
             sudo mkdir -p "/opt/alarm/${d}"
             sudo mount --bind "/${d}" "/opt/alarm/${d}"
           done
 
+      - name: Configure DNS inside the chroot
+        run: |
+          set -euo pipefail
+          # the rootfs may ship resolv.conf as a symlink, and the runner's own
+          # resolv.conf usually points at the systemd-resolved stub (127.0.0.53),
+          # which is not guaranteed to answer from inside a chroot
+          sudo rm -rf /opt/alarm/etc/resolv.conf
+          sudo install -Dm644 /etc/resolv.conf /opt/alarm/etc/resolv.conf
+
+          if ! sudo chroot /opt/alarm /usr/bin/getent hosts mirror.archlinuxarm.org > /dev/null; then
+            echo "::warning::stub resolver does not work inside the chroot, using public DNS"
+            printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\nnameserver 9.9.9.9\noptions timeout:2 attempts:3\n' \
+              | sudo tee /opt/alarm/etc/resolv.conf > /dev/null
+          fi
+
+          echo "--- /etc/resolv.conf in chroot ---"
+          sudo cat /opt/alarm/etc/resolv.conf
+          echo "--- name resolution test ---"
+          if ! sudo chroot /opt/alarm /usr/bin/getent hosts mirror.archlinuxarm.org; then
+            echo "::error::DNS does not work inside the chroot, cannot reach the ALARM mirrors"
+            exit 1
+          fi
+
       - name: Install build dependencies
         run: |
-          sudo chroot /opt/alarm /bin/bash -ec '
-            set -x
-            pacman-key --init
-            pacman-key --populate archlinuxarm
-            pacman -Syu --noconfirm --needed \
+          set -euo pipefail
+          cat > /tmp/pacman-prepare.sh <<'EOF'
+          #!/bin/bash
+          set -euxo pipefail
+          pacman-key --init
+          pacman-key --populate archlinuxarm
+
+          # the default CDN is not reachable from every runner/region: switch to
+          # alternate mirrors when the first sync fails, then retry the sync a
+          # couple of times before giving up
+          if ! pacman -Sy --noconfirm; then
+            echo "default mirrors failed, switching to alternate mirrors" >&2
+            cat > /etc/pacman.d/mirrorlist <<'MIRRORS'
+          Server = https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/$arch/$repo
+          Server = https://mirrors.ustc.edu.cn/archlinuxarm/$arch/$repo
+          Server = http://mirror.rackspace.com/archlinuxarm/$arch/$repo
+          MIRRORS
+            grep -v '^#' /etc/pacman.d/mirrorlist || true
+          fi
+
+          ok=0
+          for attempt in 1 2 3; do
+            if pacman -Syu --noconfirm --needed \
               base-devel sudo git libarchive \
-              bc cpio gettext libelf pahole perl python tar xz
-            id -u builder > /dev/null 2>&1 || useradd -m builder
-            echo "builder ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/builder
-          '
+              bc cpio gettext libelf pahole perl python tar xz; then
+              ok=1
+              break
+            fi
+            echo "pacman failed (attempt ${attempt}), retrying in 10s" >&2
+            sleep 10
+          done
+          [ "${ok}" = 1 ] || { echo "ERROR: pacman could not install the build deps" >&2; exit 1; }
+
+          id -u builder > /dev/null 2>&1 || useradd -m builder
+          echo "builder ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/builder
+          EOF
+          sudo install -Dm755 /tmp/pacman-prepare.sh /opt/alarm/tmp/pacman-prepare.sh
+          sudo chroot /opt/alarm /bin/bash /tmp/pacman-prepare.sh
 
       - name: Build kernel package
         env:
@@ -105,7 +156,7 @@ jobs:
           cd /home/builder/work/kernel
           export UCONSOLE_KERNEL_BRANCH="${BRANCH}"
           export UCONSOLE_KERNEL_REF="${REF}"
-          exec su builder -c 'makepkg --syncdeps --noconfirm'
+          exec su builder -c 'cd /home/builder/work/kernel && makepkg --syncdeps --noconfirm'
           EOF
           sudo chmod 755 /opt/alarm/tmp/build-kernel.sh
           sudo chroot /opt/alarm /bin/bash /tmp/build-kernel.sh
