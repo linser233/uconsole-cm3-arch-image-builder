@@ -137,11 +137,20 @@ jobs:
           echo "builder ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/builder
           chown -R builder:builder /work
 
-          # pass the ref explicitly: "su" may drop the environment
+          # pass the ref explicitly: "su" may drop the environment.
+          # PKGDEST/PKGEXT are set so the result is predictable: one .pkg.tar.zst
+          # in kernel/ (the rootfs makepkg.conf may default to .pkg.tar.xz)
           su builder -c "cd /work/kernel && \
             UCONSOLE_KERNEL_BRANCH='${UCONSOLE_KERNEL_BRANCH:-rpi-7.1.y}' \
             UCONSOLE_KERNEL_REF='${UCONSOLE_KERNEL_REF:-rpi-7.1.y}' \
+            PKGDEST=/work/kernel \
+            PKGEXT=.pkg.tar.zst \
             makepkg --syncdeps --noconfirm"
+
+          # the package extension depends on PKGEXT in makepkg.conf (.zst/.xz),
+          # so just show what we actually got
+          ls -la /work/kernel
+          find /work/kernel -maxdepth 1 -name '*.pkg.tar.*' -printf '%f %s bytes\n'
           EOF
 
           sudo docker run --rm \
@@ -156,11 +165,26 @@ jobs:
       - name: Verify package
         run: |
           set -euo pipefail
-          ls -l kernel/*.pkg.tar.zst
+          # PKGEXT may be .pkg.tar.zst or .pkg.tar.xz depending on makepkg.conf,
+          # so never hardcode the extension
+          shopt -s nullglob
+          pkgs=(kernel/*.pkg.tar.*)
+          shopt -u nullglob
+          if [ "${#pkgs[@]}" -eq 0 ]; then
+            echo "::error::makepkg did not leave a package in kernel/"
+            ls -la kernel
+            exit 1
+          fi
+          ls -l "${pkgs[@]}"
           sudo docker run --rm -v "${PWD}:/work" -w /work uconsole-alarm:latest /bin/bash -ec '
             set -eux
             cd /work/kernel
-            PKG=$(ls -1 ./*.pkg.tar.zst | head -n 1)
+            PKG=$(ls -1 ./*.pkg.tar.* 2>/dev/null | head -n 1)
+            if [ -z "${PKG}" ]; then
+              echo "no package found in /work/kernel:" >&2
+              ls -la . >&2
+              exit 1
+            fi
             echo "package: ${PKG}"
             bsdtar -tf "${PKG}" | grep -q "dtb/overlays/clockworkpi-uconsole-cm3.dtbo"
             bsdtar -tf "${PKG}" | grep -Eq "kernel/drivers/gpu/drm/panel/panel-cwu50\.ko"
@@ -169,8 +193,8 @@ jobs:
             echo "OK: unified cwu50 driver + clockworkpi-uconsole-cm3 overlay present"
           '
           mkdir -p artifacts
-          cp kernel/*.pkg.tar.zst artifacts/
-          (cd artifacts && sha256sum ./*.pkg.tar.zst | tee SHA256SUMS)
+          cp "${pkgs[@]}" artifacts/
+          (cd artifacts && sha256sum ./*.pkg.tar.* | tee SHA256SUMS)
 
       - name: Upload kernel package
         uses: actions/upload-artifact@v4

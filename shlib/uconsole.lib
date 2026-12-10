@@ -107,7 +107,7 @@ uc_kernel_pkgs_newest_first() {
     local index
 
     shopt -s nullglob
-    pkgs=(pkgs/linux-uconsole-rpi64-*.pkg.tar.zst)
+    pkgs=(pkgs/linux-uconsole-rpi64-*.pkg.tar.*)
     shopt -u nullglob
 
     [ "${#pkgs[@]}" -gt 0 ] || return 0
