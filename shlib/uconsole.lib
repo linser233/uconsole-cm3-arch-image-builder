@@ -52,6 +52,21 @@ uc_kernel_pkg_overlay_kind() {
     fi
 }
 
+uc_kernel_pkg_has_panel_ver() {
+    # p1: kernel package file
+    # returns 0 when the packaged cwu50 module has the "panel_ver" parameter
+    # (i.e. it was built with kernel/panel-cwu50-panelver.py). Only such a
+    # kernel can drive the v3 panel on the CM3, where the ID read over DSI
+    # does not identify the panel.
+    local pkg=$1
+    local member=""
+
+    member=$(uc_kernel_pkg_member "${pkg}" 'kernel/drivers/gpu/drm/panel/panel-cwu50\.ko')
+    [ -n "${member}" ] || return 1
+
+    uc_tar -xOf "${pkg}" "${member}" 2> /dev/null | grep -aq 'panel_ver'
+}
+
 uc_kernel_pkg_panel_support() {
     # p1: kernel package file
     # prints one of: unified, dual, legacy, unknown
@@ -155,6 +170,11 @@ uc_prepare_kernel_and_panel() {
         for candidate in "${sorted[@]}"; do
             [ -n "${newest}" ] || newest="${candidate}"
             if uc_panel_supported_by "${panel}" "$(uc_kernel_pkg_panel_support "${candidate}")"; then
+                # the v3 panel can only be switched to its init sequence by a
+                # kernel that has the panel_ver parameter, so prefer those
+                if [ "${panel}" = "txw500242b0" ] && ! uc_kernel_pkg_has_panel_ver "${candidate}"; then
+                    continue
+                fi
                 UCONSOLE_KERNEL_PKG="${candidate}"
                 break
             fi
@@ -179,6 +199,21 @@ uc_prepare_kernel_and_panel() {
     printf "Panel:          %s (cwu50 driver: %s, overlay set: %s)\n" \
         "${panel}" "${UCONSOLE_PANEL_SUPPORT}" "${UCONSOLE_OVERLAY_KIND}"
 
+    # the v3 panel needs a kernel with the panel_ver parameter: on the CM3 the
+    # ID read over DSI does not identify it, so the driver has to be told which
+    # init sequence to run (build-image.sh writes /etc/modprobe.d/...)
+    if [ "${panel}" = "txw500242b0" ] \
+        && [ "${UCONSOLE_PANEL_SUPPORT}" = "unified" ] \
+        && ! uc_kernel_pkg_has_panel_ver "${UCONSOLE_KERNEL_PKG}"; then
+        printf "\n"
+        printf "WARNING: %s has no panel_ver parameter in panel-cwu50.ko.\n" "${UCONSOLE_KERNEL_PKG}"
+        printf "         The v3 panel cannot be switched to its init sequence, so it will\n"
+        printf "         light up but show garbage. Build the kernel with the GitHub Actions\n"
+        printf "         workflow .github/workflows/build-kernel.yml (it applies\n"
+        printf "         kernel/panel-cwu50-panelver.py) and use that package.\n"
+        printf "\n"
+    fi
+
     uc_panel_supported_by "${panel}" "${UCONSOLE_PANEL_SUPPORT}" && return 0
 
     printf "\n"
@@ -191,7 +226,8 @@ uc_prepare_kernel_and_panel() {
     printf "\n"
     printf "  Booting it on a v3 panel gives garbled/snowy output, because the\n"
     printf "  init sequence is compiled into the kernel module - no config.txt\n"
-    printf "  or overlay knob can fix that.\n"
+    printf "  or overlay knob can fix that (only the panel_ver module parameter\n"
+    printf "  that build-kernel.yml adds can).\n"
     printf "\n"
     printf "  Fix it by building a new kernel package (GitHub Actions workflow\n"
     printf "  .github/workflows/build-kernel.yml, branch rpi-7.1.y) and putting\n"

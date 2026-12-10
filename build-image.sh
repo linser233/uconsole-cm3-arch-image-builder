@@ -151,28 +151,6 @@ if [ -n "${PANEL_EXTRA_CONFIG[*]}" ]; then
     } >> "${_MOUNT_POINT}/boot/config.txt"
 fi
 
-# The unified kernel's CM3 overlay calls the panel reset "reset-gpio", while the
-# cwu50 driver requests "reset-gpios" - so the panel never gets reset and the v3
-# panel ends up initialised with the old sequence. Ship a tiny extra overlay that
-# only adds the missing property. It is applied on top of the main overlay and is
-# skipped by the firmware if it fails to load, so it cannot break a working setup.
-if [ "${PANEL_RESET_FIX:-1}" = "1" ] \
-    && [ "${UCONSOLE_OVERLAY_KIND}" = "clockworkpi" ] \
-    && [ "${UCONSOLE_PANEL}" = "txw500242b0" ]; then
-    if ! command -v dtc > /dev/null 2>&1; then
-        printf "WARNING: dtc not found, skipping the panel reset fixup overlay\n"
-    elif dtc -@ -q -I dts -O dtb \
-            -o "${_MOUNT_POINT}/boot/overlays/uconsole-cm3-reset-fix.dtbo" \
-            resources/uconsole-cm3-reset-fix-overlay.dts; then
-        printf "Installed the panel reset fixup overlay\n"
-        printf "\n# re-add the panel reset line (the shipped overlay says reset-gpio, the driver wants reset-gpios)\ndtoverlay=uconsole-cm3-reset-fix\n" \
-            >> "${_MOUNT_POINT}/boot/config.txt"
-    else
-        printf "WARNING: could not build the reset fixup overlay, continuing without it\n"
-        rm -f "${_MOUNT_POINT}/boot/overlays/uconsole-cm3-reset-fix.dtbo"
-    fi
-fi
-
 # install offline packages
 # the kernel package is appended here, it carries the uConsole panel driver
 _EXTRA_PACKAGES=()
@@ -195,6 +173,84 @@ fi
 
 if [ 0 -lt "${#_EXTRA_PACKAGES[@]}" ]; then
     pacstrap -G -M -U "${_PACSTRAP_EXTRA_PARAMS[@]}" "${_MOUNT_POINT}" "${_EXTRA_PACKAGES[@]}"
+fi
+
+# Force the panel init sequence.
+#
+# On the CM3 the driver decides between the old and the new panel sequence by
+# reading the panel ID (DCS 0x04) over DSI, and that read is what fails on the
+# v3 panel (TXW500242B0-FPC-00): the screen lights up but shows garbage. The
+# sequence is compiled into the module, so the only knob is the "panel_ver"
+# module parameter that this repository's kernel package adds
+# (kernel/panel-cwu50-panelver.py).
+#
+# Empty PANEL_DRIVER_VER = derive it from UCONSOLE_PANEL:
+#   txw500242b0 (v3) -> 1 (new sequence)
+#   txw500170b0 (v2) -> 0 (old sequence)
+#   auto             -> leave the driver in charge (-1)
+#
+# No initramfs rebuild is needed: the panel driver only loads when vc4 binds,
+# which happens after switch-root (8.4s vs 5.4s in the last diag.txt), so the
+# real root's /etc/modprobe.d is in effect.
+_PANEL_FORCE_VER="${PANEL_DRIVER_VER:-}"
+if [ -z "${_PANEL_FORCE_VER}" ]; then
+    case "${UCONSOLE_PANEL}" in
+        txw500242b0) _PANEL_FORCE_VER=1 ;;
+        txw500170b0) _PANEL_FORCE_VER=0 ;;
+        *)           _PANEL_FORCE_VER="" ;;
+    esac
+fi
+
+if [ -n "${_PANEL_FORCE_VER}" ]; then
+    _PANEL_MODULE="${PANEL_DRIVER_MODULE:-panel-cwu50}"
+    _PANEL_KO=$(compgen -G "${_MOUNT_POINT}/usr/lib/modules/*/kernel/drivers/gpu/drm/panel/${_PANEL_MODULE}.ko" | head -n 1)
+
+    # An unknown module option makes modprobe fail, which would leave the
+    # device with no display at all - so only write the option when the
+    # installed driver really has the parameter.
+    if [ -n "${_PANEL_KO}" ] && grep -aq 'panel_ver' "${_PANEL_KO}"; then
+        printf "Forcing the panel init sequence: options %s panel_ver=%s\n" \
+            "${_PANEL_MODULE}" "${_PANEL_FORCE_VER}"
+        printf "# uConsole panel: %s\n# 1 = new init sequence (TXW500242B0-FPC-00), 0 = old (TXW500170B0-FPC-01)\noptions %s panel_ver=%s\n" \
+            "${UCONSOLE_PANEL}" "${_PANEL_MODULE}" "${_PANEL_FORCE_VER}" \
+            | install -Dm644 /dev/stdin "${_MOUNT_POINT}/etc/modprobe.d/uconsole-panel.conf"
+    else
+        printf "\n"
+        printf "WARNING: %s is missing from the installed kernel package or has no\n" \
+            "${_PANEL_MODULE}.ko"
+        printf "         panel_ver parameter, not forcing the init sequence.\n"
+        printf "         The kernel package was built without kernel/panel-cwu50-panelver.py,\n"
+        printf "         so a v3 panel will probably stay garbled.\n"
+        printf "\n"
+    fi
+fi
+
+# Optional extra overlay that re-adds the panel reset under its "modern" name.
+#
+# The clockworkpi-uconsole-cm3 overlay calls the panel reset "reset-gpio", and
+# the cwu50 driver requests it as "reset" - gpiolib looks up "reset-gpios" and
+# falls back to the legacy "reset-gpio", so the driver DOES get the GPIO with
+# the shipped name. This overlay is therefore not needed, and it is off by
+# default; it is kept as an escape hatch in case a kernel drops the fallback.
+# It is compiled after the kernel package is installed so that /boot/overlays
+# exists, and its config.txt line is only added when the dtbo really is there.
+if [ "${PANEL_RESET_FIX:-0}" = "1" ] \
+    && [ "${UCONSOLE_OVERLAY_KIND}" = "clockworkpi" ] \
+    && [ "${UCONSOLE_PANEL}" = "txw500242b0" ]; then
+    mkdir -p "${_MOUNT_POINT}/boot/overlays"
+    if ! command -v dtc > /dev/null 2>&1; then
+        printf "WARNING: dtc not found, skipping the panel reset fixup overlay\n"
+    elif dtc -@ -q -I dts -O dtb \
+            -o "${_MOUNT_POINT}/boot/overlays/uconsole-cm3-reset-fix.dtbo" \
+            resources/uconsole-cm3-reset-fix-overlay.dts \
+        && [ -s "${_MOUNT_POINT}/boot/overlays/uconsole-cm3-reset-fix.dtbo" ]; then
+        printf "Installed the panel reset fixup overlay\n"
+        printf "\n# re-add the panel reset line as reset-gpios (escape hatch)\ndtoverlay=uconsole-cm3-reset-fix\n" \
+            >> "${_MOUNT_POINT}/boot/config.txt"
+    else
+        printf "WARNING: could not build the reset fixup overlay, continuing without it\n"
+        rm -f "${_MOUNT_POINT}/boot/overlays/uconsole-cm3-reset-fix.dtbo"
+    fi
 fi
 
 # write fstab
@@ -305,6 +361,10 @@ printf "  privileged user : %s / %s\n" "${NEW_PRIV_USER}" "${NEW_PRIV_USER_PASS}
 printf "  kernel package  : %s\n" "${UCONSOLE_KERNEL_PKG}"
 printf "  display panel   : %s (driver: %s, overlays: %s)\n" \
     "${UCONSOLE_PANEL}" "${UCONSOLE_PANEL_SUPPORT}" "${UCONSOLE_OVERLAY_KIND}"
+if [ -n "${_PANEL_FORCE_VER}" ]; then
+    printf "  panel sequence  : panel_ver=%s (%s)\n" \
+        "${_PANEL_FORCE_VER}" "${UCONSOLE_PANEL}"
+fi
 if [ "${ENABLE_BOOT_GPIO:-0}" = "1" ]; then
     printf "  boot GPIO       : %s %s=%s (%s)\n" \
         "${BOOT_GPIO_CHIP}" "${BOOT_GPIO_LINE}" "${BOOT_GPIO_VALUE}" "${BOOT_GPIO_UNIT}"

@@ -17,7 +17,10 @@
 pkgbase=linux-uconsole-rpi64
 pkgname=${pkgbase}
 pkgver=7.1.y
-pkgrel=1
+# pkgrel 2 = panel-cwu50-panelver.py applied. It ends up in the kernel release
+# string (uname -r shows 7.1.x-2-uconsole-rpi64), which is the quickest way to
+# tell from /boot/diag.txt whether the patched kernel is really the one booted.
+pkgrel=2
 
 # kernel tree ref: branch name or commit sha
 _srcbranch="${UCONSOLE_KERNEL_BRANCH:-rpi-7.1.y}"
@@ -49,9 +52,11 @@ options=(
   !strip
 )
 source=("${_srcfile}::https://github.com/ak-rex/rpi-linux/archive/${_srcref}.tar.gz"
-        '90-linux-dtbs.hook')
+        '90-linux-dtbs.hook'
+        'panel-cwu50-panelver.py')
 # the kernel snapshot is a moving branch, the workflow records the sha it built
 sha256sums=('SKIP'
+            'SKIP'
             'SKIP')
 
 install=${pkgbase}.install
@@ -96,6 +101,13 @@ prepare() {
 
   echo "Setting config..."
   make bcm2711_defconfig
+
+  # The unified driver decides between the two init sequences by reading the
+  # panel ID over DSI. On the CM3 that read is the only detection path and it
+  # was never tested with the new panel, so add a "panel_ver" module parameter
+  # (force old/new) and log the RDID result, see panel-cwu50-panelver.py.
+  echo "Patching the cwu50 panel driver (panel_ver + RDID logging)..."
+  python ../panel-cwu50-panelver.py drivers/gpu/drm/panel/panel-cwu50.c
 
   # uConsole hardware
   _kcfg INPUT_AXP20X_PEK m
@@ -193,8 +205,16 @@ package() {
   rm -f "${modulesdir}/build" "${modulesdir}/source"
 
   echo "Checking uConsole bits..."
-  if ! compgen -G "${modulesdir}/kernel/drivers/gpu/drm/panel/panel-*cwu50*.ko*" > /dev/null; then
+  local panel_ko=""
+  panel_ko=$(compgen -G "${modulesdir}/kernel/drivers/gpu/drm/panel/panel-cwu50.ko" | head -n 1)
+  if [ -z "${panel_ko}" ]; then
     echo "ERROR: the uConsole panel driver is not in the package" >&2
+    return 1
+  fi
+  # the image builder relies on this parameter to force the init sequence for
+  # the new panel, so a package without it must never be shipped silently
+  if ! grep -aq 'panel_ver' "${panel_ko}"; then
+    echo "ERROR: ${panel_ko} has no panel_ver parameter (did the driver patch apply?)" >&2
     return 1
   fi
   if ! compgen -G "${modulesdir}/dtb/overlays/clockworkpi-uconsole-*.dtbo" > /dev/null; then
