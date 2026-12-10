@@ -1,0 +1,32 @@
+/*
+ * Re-add the uConsole panel reset line for the CM3 overlay.
+ *
+ * The clockworkpi-uconsole-cm3 overlay from ak-rex/rpi-linux describes the
+ * panel reset as "reset-gpio", but panel-cwu50 requests the GPIO through
+ * devm_gpiod_get_optional(dev, "reset") which looks for "reset-gpios". So the
+ * driver ends up with no reset GPIO at all (gpiod calls become no-ops) and the
+ * panel is never reset before the driver reads its ID and initialises it.
+ * That is fine for the old TXW500170B0 panel but the v3 panel then runs with
+ * the wrong init sequence (garbled output).
+ *
+ * This overlay is applied after clockworkpi-uconsole-cm3 and only sets the
+ * missing property. If it fails to load the firmware just skips it, so it
+ * cannot make a working setup worse.
+ */
+
+/dts-v1/;
+/plugin/;
+
+/ {
+	compatible = "brcm,bcm2835";
+
+	fragment@0 {
+		target = <&dsi1>;
+
+		__overlay__ {
+			panel@0 {
+				reset-gpios = <&gpio 8 1>; /* GPIO8, GPIO_ACTIVE_LOW */
+			};
+		};
+	};
+};

@@ -1,0 +1,13 @@
+[Unit]
+Description=uConsole boot diagnostics (/boot/diag.txt)
+After=multi-user.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# give the dsi panel driver and the backlight a moment to settle first
+ExecStart=/bin/sh -c 'sleep 10; /usr/local/bin/uconsole-diag.sh'
+TimeoutStartSec=120
+
+[Install]
+WantedBy=multi-user.target

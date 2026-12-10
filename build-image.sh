@@ -151,6 +151,28 @@ if [ -n "${PANEL_EXTRA_CONFIG[*]}" ]; then
     } >> "${_MOUNT_POINT}/boot/config.txt"
 fi
 
+# The unified kernel's CM3 overlay calls the panel reset "reset-gpio", while the
+# cwu50 driver requests "reset-gpios" - so the panel never gets reset and the v3
+# panel ends up initialised with the old sequence. Ship a tiny extra overlay that
+# only adds the missing property. It is applied on top of the main overlay and is
+# skipped by the firmware if it fails to load, so it cannot break a working setup.
+if [ "${PANEL_RESET_FIX:-1}" = "1" ] \
+    && [ "${UCONSOLE_OVERLAY_KIND}" = "clockworkpi" ] \
+    && [ "${UCONSOLE_PANEL}" = "txw500242b0" ]; then
+    if ! command -v dtc > /dev/null 2>&1; then
+        printf "WARNING: dtc not found, skipping the panel reset fixup overlay\n"
+    elif dtc -@ -q -I dts -O dtb \
+            -o "${_MOUNT_POINT}/boot/overlays/uconsole-cm3-reset-fix.dtbo" \
+            resources/uconsole-cm3-reset-fix-overlay.dts; then
+        printf "Installed the panel reset fixup overlay\n"
+        printf "\n# re-add the panel reset line (the shipped overlay says reset-gpio, the driver wants reset-gpios)\ndtoverlay=uconsole-cm3-reset-fix\n" \
+            >> "${_MOUNT_POINT}/boot/config.txt"
+    else
+        printf "WARNING: could not build the reset fixup overlay, continuing without it\n"
+        rm -f "${_MOUNT_POINT}/boot/overlays/uconsole-cm3-reset-fix.dtbo"
+    fi
+fi
+
 # install offline packages
 # the kernel package is appended here, it carries the uConsole panel driver
 _EXTRA_PACKAGES=()
@@ -255,6 +277,16 @@ if [ "${ENABLE_BOOT_GPIO:-0}" = "1" ]; then
         | install -Dm644 /dev/stdin "${_MOUNT_POINT}/etc/systemd/system/${BOOT_GPIO_UNIT}"
 
     chroot "${_MOUNT_POINT}" systemctl enable "${BOOT_GPIO_UNIT}"
+fi
+
+# keep journald logs on disk so they survive a power cycle: with a garbled panel
+# the logs are the only way to see what the panel driver did
+mkdir -p "${_MOUNT_POINT}/var/log/journal"
+
+# write /boot/diag.txt on every boot (readable from a PC, no display needed)
+if [ "${ENABLE_DIAG:-0}" = "1" ]; then
+    printf "Enabling boot diagnostics: /boot/diag.txt\n"
+    chroot "${_MOUNT_POINT}" systemctl enable uconsole-diag.service
 fi
 
 ###############################################################

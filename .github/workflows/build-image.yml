@@ -112,7 +112,7 @@ jobs:
               done
 
               pacman -Syu --noconfirm --needed \
-                arch-install-scripts parted dosfstools e2fsprogs zstd \
+                arch-install-scripts parted dosfstools e2fsprogs zstd dtc \
                 qemu-user-static qemu-user-static-binfmt
 
               # aarch64 binfmt for the pacstrap/chroot steps. The F(ix) flag makes
