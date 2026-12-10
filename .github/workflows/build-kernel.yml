@@ -61,6 +61,41 @@ jobs:
           echo "ref=${ref}"       >> "${GITHUB_OUTPUT}"
           echo "Building ak-rex/rpi-linux@${ref} (branch ${branch})"
 
+      # The ARM runners only have a ~14 GiB SSD. A kernel build needs several
+      # GiB on top of the rootfs, so put the chroot and the pacman cache on the
+      # biggest filesystem available instead of always using /opt.
+      - name: Pick scratch disk
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /opt/hostedtoolcache /usr/local/lib/android \
+                      /usr/share/swift /opt/ghc /opt/google/chrome 2>/dev/null || true
+          sudo docker image prune -af > /dev/null 2>&1 || true
+          sudo apt-get clean
+
+          best="/opt"
+          best_avail="$(df -Pm /opt | awk 'NR==2 {print $4}')"
+          for d in /mnt /tmp /var/tmp /home; do
+            [ -d "${d}" ] || continue
+            avail="$(df -Pm "${d}" | awk 'NR==2 {print $4}')"
+            if [ "${avail:-0}" -gt "${best_avail:-0}" ]; then
+              best="${d}"
+              best_avail="${avail}"
+            fi
+          done
+
+          echo "=== filesystems ==="
+          df -h
+
+          echo "scratch base: ${best} (${best_avail} MiB free)"
+          if [ "${best_avail:-0}" -lt 6000 ]; then
+            echo "::warning::only ${best_avail} MiB free, the kernel build may run out of disk"
+          fi
+
+          sudo mkdir -p "${best}/alarm-chroot" "${best}/alarm-pkgcache"
+          sudo chmod 755 "${best}/alarm-chroot" "${best}/alarm-pkgcache"
+          echo "ALARM_ROOT=${best}/alarm-chroot"   >> "${GITHUB_ENV}"
+          echo "ALARM_CACHE=${best}/alarm-pkgcache" >> "${GITHUB_ENV}"
+
       - name: Bootstrap Arch Linux ARM rootfs
         run: |
           set -euo pipefail
@@ -68,12 +103,20 @@ jobs:
           sudo apt-get install -y --no-install-recommends ca-certificates curl xz-utils
           curl -fsSL -o /tmp/alarm.tar.gz \
             http://os.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz
-          sudo mkdir -p /opt/alarm
-          sudo tar -xzf /tmp/alarm.tar.gz -C /opt/alarm
+          sudo tar -xzf /tmp/alarm.tar.gz -C "${ALARM_ROOT}"
+          rm -f /tmp/alarm.tar.gz
+
+          # pacman insists on a real mount point for its cache directory,
+          # otherwise it cannot work out the free space and aborts the
+          # transaction with "could not determine cachedir mount point"
+          sudo mkdir -p "${ALARM_ROOT}/var/cache/pacman/pkg"
+          sudo mount --bind "${ALARM_CACHE}" "${ALARM_ROOT}/var/cache/pacman/pkg"
+
           for d in dev dev/pts proc sys; do
-            sudo mkdir -p "/opt/alarm/${d}"
-            sudo mount --bind "/${d}" "/opt/alarm/${d}"
+            sudo mkdir -p "${ALARM_ROOT}/${d}"
+            sudo mount --bind "/${d}" "${ALARM_ROOT}/${d}"
           done
+          df -h "${ALARM_ROOT}"
 
       - name: Configure DNS inside the chroot
         run: |
@@ -81,19 +124,19 @@ jobs:
           # the rootfs may ship resolv.conf as a symlink, and the runner's own
           # resolv.conf usually points at the systemd-resolved stub (127.0.0.53),
           # which is not guaranteed to answer from inside a chroot
-          sudo rm -rf /opt/alarm/etc/resolv.conf
-          sudo install -Dm644 /etc/resolv.conf /opt/alarm/etc/resolv.conf
+          sudo rm -rf "${ALARM_ROOT}/etc/resolv.conf"
+          sudo install -Dm644 /etc/resolv.conf "${ALARM_ROOT}/etc/resolv.conf"
 
-          if ! sudo chroot /opt/alarm /usr/bin/getent hosts mirror.archlinuxarm.org > /dev/null; then
+          if ! sudo chroot "${ALARM_ROOT}" /usr/bin/getent hosts mirror.archlinuxarm.org > /dev/null; then
             echo "::warning::stub resolver does not work inside the chroot, using public DNS"
             printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\nnameserver 9.9.9.9\noptions timeout:2 attempts:3\n' \
-              | sudo tee /opt/alarm/etc/resolv.conf > /dev/null
+              | sudo tee "${ALARM_ROOT}/etc/resolv.conf" > /dev/null
           fi
 
           echo "--- /etc/resolv.conf in chroot ---"
-          sudo cat /opt/alarm/etc/resolv.conf
+          sudo cat "${ALARM_ROOT}/etc/resolv.conf"
           echo "--- name resolution test ---"
-          if ! sudo chroot /opt/alarm /usr/bin/getent hosts mirror.archlinuxarm.org; then
+          if ! sudo chroot "${ALARM_ROOT}" /usr/bin/getent hosts mirror.archlinuxarm.org; then
             echo "::error::DNS does not work inside the chroot, cannot reach the ALARM mirrors"
             exit 1
           fi
@@ -108,9 +151,8 @@ jobs:
           pacman-key --populate archlinuxarm
 
           # the default CDN is not reachable from every runner/region: switch to
-          # alternate mirrors when the first sync fails, then retry the sync a
-          # couple of times before giving up
-          if ! pacman -Sy --noconfirm; then
+          # alternate mirrors when the first sync fails, then retry a few times
+          if ! pacman -Sy --noconfirm --disable-download-timeout; then
             echo "default mirrors failed, switching to alternate mirrors" >&2
             cat > /etc/pacman.d/mirrorlist <<'MIRRORS'
           Server = https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/$arch/$repo
@@ -122,22 +164,27 @@ jobs:
 
           ok=0
           for attempt in 1 2 3; do
-            if pacman -Syu --noconfirm --needed \
+            if pacman -Syu --noconfirm --needed --disable-download-timeout \
               base-devel sudo git libarchive \
               bc cpio gettext libelf pahole perl python tar xz; then
               ok=1
               break
             fi
             echo "pacman failed (attempt ${attempt}), retrying in 10s" >&2
+            df -h /
             sleep 10
           done
           [ "${ok}" = 1 ] || { echo "ERROR: pacman could not install the build deps" >&2; exit 1; }
 
+          # the cache lives on a bind mount, but there is no reason to keep
+          # 500 MiB of packages around while compiling a kernel
+          pacman -Sc --noconfirm || true
+
           id -u builder > /dev/null 2>&1 || useradd -m builder
           echo "builder ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/builder
           EOF
-          sudo install -Dm755 /tmp/pacman-prepare.sh /opt/alarm/tmp/pacman-prepare.sh
-          sudo chroot /opt/alarm /bin/bash /tmp/pacman-prepare.sh
+          sudo install -Dm755 /tmp/pacman-prepare.sh "${ALARM_ROOT}/tmp/pacman-prepare.sh"
+          sudo chroot "${ALARM_ROOT}" /bin/bash /tmp/pacman-prepare.sh
 
       - name: Build kernel package
         env:
@@ -145,12 +192,12 @@ jobs:
           REF: ${{ steps.ref.outputs.ref }}
         run: |
           set -euo pipefail
-          sudo rm -rf /opt/alarm/home/builder/work
-          sudo mkdir -p /opt/alarm/home/builder/work
-          sudo cp -a . /opt/alarm/home/builder/work/
-          sudo chown -R builder:builder /opt/alarm/home/builder
+          sudo rm -rf "${ALARM_ROOT}/home/builder/work"
+          sudo mkdir -p "${ALARM_ROOT}/home/builder/work"
+          sudo cp -a . "${ALARM_ROOT}/home/builder/work/"
+          sudo chown -R builder:builder "${ALARM_ROOT}/home/builder"
 
-          sudo tee /opt/alarm/tmp/build-kernel.sh > /dev/null <<EOF
+          sudo tee "${ALARM_ROOT}/tmp/build-kernel.sh" > /dev/null <<EOF
           #!/bin/bash
           set -euxo pipefail
           cd /home/builder/work/kernel
@@ -158,13 +205,13 @@ jobs:
           export UCONSOLE_KERNEL_REF="${REF}"
           exec su builder -c 'cd /home/builder/work/kernel && makepkg --syncdeps --noconfirm'
           EOF
-          sudo chmod 755 /opt/alarm/tmp/build-kernel.sh
-          sudo chroot /opt/alarm /bin/bash /tmp/build-kernel.sh
+          sudo chmod 755 "${ALARM_ROOT}/tmp/build-kernel.sh"
+          sudo chroot "${ALARM_ROOT}" /bin/bash /tmp/build-kernel.sh
 
       - name: Verify package
         run: |
           set -euo pipefail
-          sudo chroot /opt/alarm /bin/bash -ec '
+          sudo chroot "${ALARM_ROOT}" /bin/bash -ec '
             set -eux
             cd /home/builder/work/kernel
             PKG=$(ls -1 ./*.pkg.tar.zst | head -n 1)
@@ -176,7 +223,7 @@ jobs:
             echo "OK: unified cwu50 driver + clockworkpi-uconsole-cm3 overlay present"
           '
           mkdir -p artifacts
-          sudo cp /opt/alarm/home/builder/work/kernel/*.pkg.tar.zst artifacts/
+          sudo cp "${ALARM_ROOT}"/home/builder/work/kernel/*.pkg.tar.zst artifacts/
           sudo chown "$(id -u):$(id -g)" artifacts/*.pkg.tar.zst
           (cd artifacts && sha256sum ./*.pkg.tar.zst | tee SHA256SUMS)
 
