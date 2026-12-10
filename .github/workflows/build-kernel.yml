@@ -4,8 +4,12 @@ name: build-kernel
 # uConsole panel driver (TXW500170B0 *and* TXW500242B0) plus the
 # clockworkpi-uconsole-* overlays.
 #
-# The package is built natively on an ARM runner with the official Arch Linux
-# ARM rootfs, so no cross toolchain and no qemu are involved.
+# The package is built natively on an ARM runner from the official Arch Linux
+# ARM rootfs, imported as a docker image. A plain chroot does not work well:
+# inside a chroot "/" is not a mount point, and pacman then aborts with
+# "could not determine root mount point /". A container root is a real mount,
+# so pacman's disk space accounting works, and DNS is handled by docker.
+#
 # NOTE: ubuntu-24.04-arm runners are free for public repositories.
 #
 # Result: linux-uconsole-rpi64-*.pkg.tar.zst as workflow artifact (and attached
@@ -61,92 +65,30 @@ jobs:
           echo "ref=${ref}"       >> "${GITHUB_OUTPUT}"
           echo "Building ak-rex/rpi-linux@${ref} (branch ${branch})"
 
-      # The ARM runners only have a ~14 GiB SSD. A kernel build needs several
-      # GiB on top of the rootfs, so put the chroot and the pacman cache on the
-      # biggest filesystem available instead of always using /opt.
-      - name: Pick scratch disk
+      - name: Import Arch Linux ARM rootfs as docker image
         run: |
           set -euo pipefail
-          sudo rm -rf /usr/share/dotnet /opt/hostedtoolcache /usr/local/lib/android \
-                      /usr/share/swift /opt/ghc /opt/google/chrome 2>/dev/null || true
+          sudo rm -rf /usr/share/dotnet /opt/hostedtoolcache /usr/local/lib/android 2>/dev/null || true
           sudo docker image prune -af > /dev/null 2>&1 || true
-          sudo apt-get clean
-
-          best="/opt"
-          best_avail="$(df -Pm /opt | awk 'NR==2 {print $4}')"
-          for d in /mnt /tmp /var/tmp /home; do
-            [ -d "${d}" ] || continue
-            avail="$(df -Pm "${d}" | awk 'NR==2 {print $4}')"
-            if [ "${avail:-0}" -gt "${best_avail:-0}" ]; then
-              best="${d}"
-              best_avail="${avail}"
-            fi
-          done
-
           echo "=== filesystems ==="
-          df -h
+          df -h / /var/lib/docker 2>/dev/null || df -h /
 
-          echo "scratch base: ${best} (${best_avail} MiB free)"
-          if [ "${best_avail:-0}" -lt 6000 ]; then
-            echo "::warning::only ${best_avail} MiB free, the kernel build may run out of disk"
-          fi
-
-          sudo mkdir -p "${best}/alarm-chroot" "${best}/alarm-pkgcache"
-          sudo chmod 755 "${best}/alarm-chroot" "${best}/alarm-pkgcache"
-          echo "ALARM_ROOT=${best}/alarm-chroot"   >> "${GITHUB_ENV}"
-          echo "ALARM_CACHE=${best}/alarm-pkgcache" >> "${GITHUB_ENV}"
-
-      - name: Bootstrap Arch Linux ARM rootfs
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ca-certificates curl xz-utils
           curl -fsSL -o /tmp/alarm.tar.gz \
             http://os.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz
-          sudo tar -xzf /tmp/alarm.tar.gz -C "${ALARM_ROOT}"
+          sudo docker import /tmp/alarm.tar.gz uconsole-alarm:latest
           rm -f /tmp/alarm.tar.gz
+          sudo docker run --rm uconsole-alarm:latest /bin/bash -c 'cat /etc/os-release; uname -m'
 
-          # pacman insists on a real mount point for its cache directory,
-          # otherwise it cannot work out the free space and aborts the
-          # transaction with "could not determine cachedir mount point"
-          sudo mkdir -p "${ALARM_ROOT}/var/cache/pacman/pkg"
-          sudo mount --bind "${ALARM_CACHE}" "${ALARM_ROOT}/var/cache/pacman/pkg"
-
-          for d in dev dev/pts proc sys; do
-            sudo mkdir -p "${ALARM_ROOT}/${d}"
-            sudo mount --bind "/${d}" "${ALARM_ROOT}/${d}"
-          done
-          df -h "${ALARM_ROOT}"
-
-      - name: Configure DNS inside the chroot
+      - name: Build kernel package
+        env:
+          BRANCH: ${{ steps.ref.outputs.branch }}
+          REF: ${{ steps.ref.outputs.ref }}
         run: |
           set -euo pipefail
-          # the rootfs may ship resolv.conf as a symlink, and the runner's own
-          # resolv.conf usually points at the systemd-resolved stub (127.0.0.53),
-          # which is not guaranteed to answer from inside a chroot
-          sudo rm -rf "${ALARM_ROOT}/etc/resolv.conf"
-          sudo install -Dm644 /etc/resolv.conf "${ALARM_ROOT}/etc/resolv.conf"
-
-          if ! sudo chroot "${ALARM_ROOT}" /usr/bin/getent hosts mirror.archlinuxarm.org > /dev/null; then
-            echo "::warning::stub resolver does not work inside the chroot, using public DNS"
-            printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\nnameserver 9.9.9.9\noptions timeout:2 attempts:3\n' \
-              | sudo tee "${ALARM_ROOT}/etc/resolv.conf" > /dev/null
-          fi
-
-          echo "--- /etc/resolv.conf in chroot ---"
-          sudo cat "${ALARM_ROOT}/etc/resolv.conf"
-          echo "--- name resolution test ---"
-          if ! sudo chroot "${ALARM_ROOT}" /usr/bin/getent hosts mirror.archlinuxarm.org; then
-            echo "::error::DNS does not work inside the chroot, cannot reach the ALARM mirrors"
-            exit 1
-          fi
-
-      - name: Install build dependencies
-        run: |
-          set -euo pipefail
-          cat > /tmp/pacman-prepare.sh <<'EOF'
+          cat > /tmp/build-kernel.sh <<'EOF'
           #!/bin/bash
           set -euxo pipefail
+
           pacman-key --init
           pacman-key --populate archlinuxarm
 
@@ -159,14 +101,14 @@ jobs:
           Server = https://mirrors.ustc.edu.cn/archlinuxarm/$arch/$repo
           Server = http://mirror.rackspace.com/archlinuxarm/$arch/$repo
           MIRRORS
-            grep -v '^#' /etc/pacman.d/mirrorlist || true
           fi
 
           ok=0
           for attempt in 1 2 3; do
             if pacman -Syu --noconfirm --needed --disable-download-timeout \
-              base-devel sudo git libarchive \
-              bc cpio gettext libelf pahole perl python tar xz; then
+                --ignore linux-aarch64 \
+                base-devel sudo git libarchive \
+                bc cpio gettext libelf pahole perl python tar xz; then
               ok=1
               break
             fi
@@ -174,46 +116,37 @@ jobs:
             df -h /
             sleep 10
           done
-          [ "${ok}" = 1 ] || { echo "ERROR: pacman could not install the build deps" >&2; exit 1; }
+          [ "${ok}" = 1 ] || { echo "ERROR: could not install the build deps" >&2; exit 1; }
 
-          # the cache lives on a bind mount, but there is no reason to keep
-          # 500 MiB of packages around while compiling a kernel
           pacman -Sc --noconfirm || true
 
+          # makepkg refuses to run as root
           id -u builder > /dev/null 2>&1 || useradd -m builder
           echo "builder ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/builder
-          EOF
-          sudo install -Dm755 /tmp/pacman-prepare.sh "${ALARM_ROOT}/tmp/pacman-prepare.sh"
-          sudo chroot "${ALARM_ROOT}" /bin/bash /tmp/pacman-prepare.sh
+          chown -R builder:builder /work
 
-      - name: Build kernel package
-        env:
-          BRANCH: ${{ steps.ref.outputs.branch }}
-          REF: ${{ steps.ref.outputs.ref }}
-        run: |
-          set -euo pipefail
-          sudo rm -rf "${ALARM_ROOT}/home/builder/work"
-          sudo mkdir -p "${ALARM_ROOT}/home/builder/work"
-          sudo cp -a . "${ALARM_ROOT}/home/builder/work/"
-          sudo chown -R builder:builder "${ALARM_ROOT}/home/builder"
-
-          sudo tee "${ALARM_ROOT}/tmp/build-kernel.sh" > /dev/null <<EOF
-          #!/bin/bash
-          set -euxo pipefail
-          cd /home/builder/work/kernel
-          export UCONSOLE_KERNEL_BRANCH="${BRANCH}"
-          export UCONSOLE_KERNEL_REF="${REF}"
-          exec su builder -c 'cd /home/builder/work/kernel && makepkg --syncdeps --noconfirm'
+          # pass the ref explicitly: "su" may drop the environment
+          su builder -c "cd /work/kernel && \
+            UCONSOLE_KERNEL_BRANCH='${UCONSOLE_KERNEL_BRANCH:-rpi-7.1.y}' \
+            UCONSOLE_KERNEL_REF='${UCONSOLE_KERNEL_REF:-rpi-7.1.y}' \
+            makepkg --syncdeps --noconfirm"
           EOF
-          sudo chmod 755 "${ALARM_ROOT}/tmp/build-kernel.sh"
-          sudo chroot "${ALARM_ROOT}" /bin/bash /tmp/build-kernel.sh
+
+          sudo docker run --rm \
+            -e UCONSOLE_KERNEL_BRANCH="${BRANCH}" \
+            -e UCONSOLE_KERNEL_REF="${REF}" \
+            -v "${PWD}:/work" \
+            -v /tmp/build-kernel.sh:/build-kernel.sh:ro \
+            -w /work \
+            uconsole-alarm:latest /bin/bash /build-kernel.sh
 
       - name: Verify package
         run: |
           set -euo pipefail
-          sudo chroot "${ALARM_ROOT}" /bin/bash -ec '
+          ls -l kernel/*.pkg.tar.zst
+          sudo docker run --rm -v "${PWD}:/work" -w /work uconsole-alarm:latest /bin/bash -ec '
             set -eux
-            cd /home/builder/work/kernel
+            cd /work/kernel
             PKG=$(ls -1 ./*.pkg.tar.zst | head -n 1)
             echo "package: ${PKG}"
             bsdtar -tf "${PKG}" | grep -q "dtb/overlays/clockworkpi-uconsole-cm3.dtbo"
@@ -223,8 +156,7 @@ jobs:
             echo "OK: unified cwu50 driver + clockworkpi-uconsole-cm3 overlay present"
           '
           mkdir -p artifacts
-          sudo cp "${ALARM_ROOT}"/home/builder/work/kernel/*.pkg.tar.zst artifacts/
-          sudo chown "$(id -u):$(id -g)" artifacts/*.pkg.tar.zst
+          cp kernel/*.pkg.tar.zst artifacts/
           (cd artifacts && sha256sum ./*.pkg.tar.zst | tee SHA256SUMS)
 
       - name: Upload kernel package
