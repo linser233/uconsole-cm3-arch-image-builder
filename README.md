@@ -71,16 +71,25 @@ tree with the uConsole bits merged in).
   `clockworkpi-uconsole-cm3/cm4/cm4s`.
 - `rpi-6.12.y` - has the second init sequence too, but no CM3 specific path.
 
-CI builds it on a native ARM runner (Arch Linux ARM rootfs in a chroot, no
-cross toolchain, no qemu):
+CI builds it on a native ARM runner (Arch Linux ARM rootfs in a docker
+container, no cross toolchain, no qemu):
 
 > Actions -> **build-kernel** -> Run workflow
 
-Inputs: `branch` (default `rpi-7.1.y`), `ref` (optional commit/tag), and
-`build_image` (also build the SD image with the fresh kernel, needs a
-privileged container, off by default). The resulting
-`linux-uconsole-rpi64-*.pkg.tar.zst` is a workflow artifact; on a tag it is also
-attached to the release.
+Inputs: `branch` (default `rpi-7.1.y`) and `ref` (optional commit/tag). The
+resulting `linux-uconsole-rpi64-*.pkg.tar.zst` is a workflow artifact; on a tag
+it is also attached to the release.
+
+The SD card image is built by a **separate** workflow, so redoing an image does
+not recompile the kernel:
+
+> Actions -> **build-image** -> Run workflow
+
+It picks up the kernel package from the latest successful `build-kernel` run
+(override with `kernel_run_id`), runs `build-image.sh` in a privileged
+`archlinux` container (loop devices + aarch64 binfmt are set up there) and
+uploads `*.img.zst`. It also runs automatically after every successful
+`build-kernel`.
 
 Local build (on an aarch64 Arch machine):
 

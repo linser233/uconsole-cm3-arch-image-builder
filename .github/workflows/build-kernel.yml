@@ -27,11 +27,6 @@ on:
         description: 'commit sha or tag (optional, wins over branch)'
         required: false
         default: ''
-      build_image:
-        description: 'Also build the SD card image with the fresh kernel (slow, needs a privileged container)'
-        type: boolean
-        required: false
-        default: false
   push:
     branches: [main, master]
     paths:
@@ -210,50 +205,3 @@ jobs:
         with:
           files: artifacts/*
           fail_on_unmatched_files: true
-
-  # Optional: build the SD card image using the freshly built kernel.
-  # Needs a privileged container for loop devices, mounts and binfmt (qemu).
-  image:
-    needs: kernel
-    if: ${{ inputs.build_image == true }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Download kernel package
-        uses: actions/download-artifact@v4
-        with:
-          name: linux-uconsole-rpi64-${{ inputs.branch || 'rpi-7.1.y' }}
-          path: pkgs
-
-      - name: Build image
-        run: |
-          set -euo pipefail
-          ls -l pkgs
-          mkdir -p out
-          # WORKING_DIR of settings.env is /tmp/image-build, keep the result on the host
-          docker run --privileged --rm \
-            -v "${PWD}:/build" \
-            -v "${PWD}/out:/tmp/image-build" \
-            -w /build \
-            archlinux:latest /bin/bash -ec '
-              # pacman 7 + Landlock sandbox: keep it off, same reason as above
-              for key in DisableSandbox DisableSandboxFilesystem DisableSandboxSyscalls; do
-                grep -q "^${key}" /etc/pacman.conf || sed -i "/^\[options\]/a ${key}" /etc/pacman.conf
-              done
-              pacman -Syu --noconfirm --needed \
-                arch-install-scripts parted dosfstools e2fsprogs zstd \
-                qemu-user-static qemu-user-static-binfmt
-              (update-binfmts --enable qemu-aarch64 || true)
-              ./build-image.sh
-            '
-          ls -l out
-
-      - name: Upload image
-        uses: actions/upload-artifact@v4
-        with:
-          name: uconsole-cm3-image
-          path: out/*.img
-          if-no-files-found: warn
-          retention-days: 14

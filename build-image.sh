@@ -75,6 +75,21 @@ _LOOP_DEVICE=$(losetup -f -P --show "${_IMAGE_FILE_PATH}")
 # sometimes the partition table is not loaded(we're fast XD)
 partprobe "${_LOOP_DEVICE}"
 
+# containers have no udev, so the /dev/<loop>pN nodes for the freshly scanned
+# partitions are missing even though the kernel knows about them. Create them
+# from sysfs (on a normal system with udev they already exist and this is a no-op).
+for _sysdir in /sys/class/block/"$(basename "${_LOOP_DEVICE}")"p*; do
+    [ -e "${_sysdir}" ] || continue
+    _part_name=$(basename "${_sysdir}")
+    if [ -e "/dev/${_part_name}" ]; then
+        continue
+    fi
+    _part_major=$(cut -d: -f1 "${_sysdir}/dev")
+    _part_minor=$(cut -d: -f2 "${_sysdir}/dev")
+    printf "Creating missing device node /dev/%s (%s:%s)\n" "${_part_name}" "${_part_major}" "${_part_minor}"
+    mknod "/dev/${_part_name}" b "${_part_major}" "${_part_minor}"
+done
+
 # format partitions
 format_partitions "${_LOOP_DEVICE}" "${MBR_PARTITION_SETUP[@]}"
 
@@ -196,7 +211,7 @@ if [ -f "${UBOOT_BINARY}" ]; then
     "
     sed "${_sed_subst}" "${BOOT_ENV_TEMPLATE}" | install -Dm644 /dev/stdin "${_MOUNT_POINT}/boot/bootEnv.txt"
     # some fixup
-    if ! grep "^rootdev" "${_MOUNT_POINT}/boot/bootEnv.txt" > /dev/null; then
+        if ! grep "^rootdev" "${_MOUNT_POINT}/boot/bootEnv.txt" > /dev/null; then
         printf "rootdev=UUID=%s\n" ${_MOUNT_POINT_UUID} >> "${_MOUNT_POINT}/boot/bootEnv.txt"
     fi
 fi

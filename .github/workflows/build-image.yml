@@ -1,0 +1,148 @@
+name: build-image
+
+# Builds the uConsole CM3 SD card image from an already built kernel package.
+# Runs standalone (workflow_dispatch) or automatically after a successful
+# build-kernel run, so the kernel does not have to be compiled again just to
+# redo the image.
+#
+# The kernel package is fetched from the build-kernel artifacts of the given
+# run (or the latest successful one) into pkgs/, then build-image.sh runs inside
+# a privileged archlinux container, which needs:
+#   * loop devices + device nodes for their partitions (no udev in a container,
+#     build-image.sh creates the nodes from sysfs),
+#   * aarch64 binfmt for the pacstrap/chroot steps (qemu-user-static-binfmt).
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_run_id:
+        description: 'build-kernel run id to take the kernel package from (empty = latest successful)'
+        required: false
+        default: ''
+      panel:
+        description: 'panel: txw500242b0 (v3) or txw500170b0 (v1)'
+        required: false
+        default: 'txw500242b0'
+  workflow_run:
+    workflows: ["build-kernel"]
+    types: [completed]
+  push:
+    branches: [main, master]
+    paths:
+      - '.github/workflows/build-image.yml'
+      - 'build-image.sh'
+      - 'shlib/**'
+      - 'resources/**'
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: build-image-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  image:
+    # on workflow_run only continue when the kernel build succeeded
+    if: >-
+      github.event_name != 'workflow_run' ||
+      github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve kernel run
+        id: run
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_RUN_ID: ${{ inputs.kernel_run_id }}
+          TRIGGER_RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          run_id="${INPUT_RUN_ID}"
+          [ -n "${run_id}" ] || run_id="${TRIGGER_RUN_ID}"
+          if [ -z "${run_id}" ]; then
+            run_id=$(gh run list --repo "${GITHUB_REPOSITORY}" \
+              --workflow build-kernel.yml --status success --limit 1 \
+              --json databaseId --jq '.[0].databaseId')
+          fi
+          echo "using build-kernel run ${run_id}"
+          echo "run_id=${run_id}" >> "${GITHUB_OUTPUT}"
+
+      - name: Download kernel package
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ steps.run.outputs.run_id }}
+        run: |
+          set -euo pipefail
+          name=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/artifacts" \
+            --jq '.artifacts[].name' | grep -m1 '^linux-uconsole-rpi64-' || true)
+          if [ -z "${name}" ]; then
+            echo "::error::no kernel artifact found in run ${RUN_ID}"
+            exit 1
+          fi
+          echo "artifact: ${name}"
+          mkdir -p pkgs
+          gh run download "${RUN_ID}" --repo "${GITHUB_REPOSITORY}" -n "${name}" -D pkgs
+          rm -f pkgs/SHA256SUMS
+          ls -l pkgs
+
+      - name: Build SD card image
+        env:
+          PANEL: ${{ inputs.panel || 'txw500242b0' }}
+        run: |
+          set -euo pipefail
+          sed -i "s/^UCONSOLE_PANEL=.*/UCONSOLE_PANEL=\"${PANEL}\"/" settings.env
+          grep -E '^(UCONSOLE_PANEL|UCONSOLE_KERNEL_PKG)=' settings.env
+          mkdir -p out
+
+          # WORKING_DIR of settings.env is /tmp/image-build: keep the result on the host
+          docker run --privileged --rm \
+            -v "${PWD}:/build" \
+            -v "${PWD}/out:/tmp/image-build" \
+            -w /build \
+            archlinux:latest /bin/bash -ec '
+              set -eux
+
+              # pacman 7 downloads in a Landlock sandbox, which docker seccomp blocks
+              for key in DisableSandbox DisableSandboxFilesystem DisableSandboxSyscalls; do
+                grep -q "^${key}" /etc/pacman.conf || sed -i "/^\[options\]/a ${key}" /etc/pacman.conf
+              done
+
+              pacman -Syu --noconfirm --needed \
+                arch-install-scripts parted dosfstools e2fsprogs zstd \
+                qemu-user-static qemu-user-static-binfmt
+
+              # aarch64 binfmt for the pacstrap/chroot steps. The F(ix) flag makes
+              # the kernel cache the interpreter at registration time, so it works
+              # even though the host has no qemu-user-static installed.
+              mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc 2>/dev/null || true
+              if [ -f /usr/lib/binfmt.d/qemu-aarch64.conf ]; then
+                cat /usr/lib/binfmt.d/qemu-aarch64.conf > /proc/sys/fs/binfmt_misc/register 2>/dev/null || true
+              fi
+              if [ ! -e /proc/sys/fs/binfmt_misc/qemu-aarch64 ]; then
+                printf "%s\n" ":qemu-aarch64:M::\x7f\x45\x4c\x46\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\xb7\x00:\xff\xff\xff\xff\xff\xff\xff\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff:/usr/bin/qemu-aarch64-static:PF" \
+                  > /proc/sys/fs/binfmt_misc/register
+              fi
+              ls -l /proc/sys/fs/binfmt_misc || true
+
+              ./build-image.sh
+
+              img=$(ls -1 /tmp/image-build/*.img | head -n 1)
+              zstd -T0 -q -f --rm "${img}"
+            '
+
+          ls -l out
+          (cd out && sha256sum ./*.img.zst | tee SHA256SUMS)
+
+      - name: Upload image
+        uses: actions/upload-artifact@v4
+        with:
+          name: uconsole-cm3-image
+          path: |
+            out/*.img.zst
+            out/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 30
