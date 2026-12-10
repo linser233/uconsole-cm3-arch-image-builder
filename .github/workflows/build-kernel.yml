@@ -89,6 +89,18 @@ jobs:
           #!/bin/bash
           set -euxo pipefail
 
+          # pacman 7 downloads in a Landlock sandbox on top of an "alpm" user.
+          # Docker's default seccomp profile blocks the landlock syscalls, so
+          # pacman dies with "Landlock ruleset could not be applied" and
+          # "switching to sandbox user 'alpm' failed". Disable the sandbox:
+          # the key name differs between pacman 7.0 and 7.1, unknown keys are
+          # only a warning.
+          for key in DisableSandbox DisableSandboxFilesystem DisableSandboxSyscalls; do
+            grep -q "^${key}" /etc/pacman.conf \
+              || sed -i "/^\[options\]/a ${key}" /etc/pacman.conf
+          done
+          grep -n 'DisableSandbox' /etc/pacman.conf || true
+
           pacman-key --init
           pacman-key --populate archlinuxarm
 
@@ -133,6 +145,7 @@ jobs:
           EOF
 
           sudo docker run --rm \
+            --security-opt seccomp=unconfined \
             -e UCONSOLE_KERNEL_BRANCH="${BRANCH}" \
             -e UCONSOLE_KERNEL_REF="${REF}" \
             -v "${PWD}:/work" \
@@ -201,6 +214,10 @@ jobs:
             -v "${PWD}/out:/tmp/image-build" \
             -w /build \
             archlinux:latest /bin/bash -ec '
+              # pacman 7 + Landlock sandbox: keep it off, same reason as above
+              for key in DisableSandbox DisableSandboxFilesystem DisableSandboxSyscalls; do
+                grep -q "^${key}" /etc/pacman.conf || sed -i "/^\[options\]/a ${key}" /etc/pacman.conf
+              done
               pacman -Syu --noconfirm --needed \
                 arch-install-scripts parted dosfstools e2fsprogs zstd \
                 qemu-user-static qemu-user-static-binfmt
