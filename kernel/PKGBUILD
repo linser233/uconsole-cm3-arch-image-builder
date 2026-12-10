@@ -139,6 +139,10 @@ prepare() {
 
 build() {
   cd "${_srcname}"
+  # "Image" is the uncompressed arm64 image (that is what the RPi firmware
+  # loads as kernel8.img). Do not rely on "make image_name": bcm2711_defconfig
+  # enables CONFIG_KERNEL_GZIP, which makes image_name point at Image.gz even
+  # when only Image was requested.
   make -j"$(nproc)" KERNELRELEASE="$(< version)" Image modules dtbs
 }
 
@@ -167,10 +171,14 @@ package() {
   local modulesdir="${pkgdir}/usr/lib/modules/${kernver}"
 
   echo "Installing boot image..."
+  # always the uncompressed Image; the RPi firmware (kernel= in config.txt)
+  # handles plain arm64 images and there is no dependency on Image.gz
+  local image="arch/arm64/boot/Image"
+  [ -f "${image}" ] || { echo "ERROR: ${image} is missing" >&2; return 1; }
   # systemd expects the kernel here (hibernation support)
-  install -Dm644 "$(make -s image_name)" "${modulesdir}/vmlinuz"
+  install -Dm644 "${image}" "${modulesdir}/vmlinuz"
   # the RPi firmware loads this one, see "kernel=" in /boot/config.txt
-  install -Dm644 "$(make -s image_name)" "${pkgdir}/boot/vmlinuz-${pkgbase}"
+  install -Dm644 "${image}" "${pkgdir}/boot/vmlinuz-${pkgbase}"
 
   # used by mkinitcpio to name the kernel
   echo "${pkgbase}" | install -Dm644 /dev/stdin "${modulesdir}/pkgbase"
