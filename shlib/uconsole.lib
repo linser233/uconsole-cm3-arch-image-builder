@@ -1,0 +1,212 @@
+#
+# uConsole specific helpers.
+#
+# The uConsole panel is driven by a kernel module and configured by a device
+# tree overlay, both of which live inside the linux-uconsole-rpi64 package.
+# Old and new panels need different init sequences, and there have been two
+# generations of that kernel support:
+#
+#   legacy  generation: overlay "uconsole.dtbo" (compatible "clockwork,cwu50"),
+#          driver with one init sequence -> TXW500170B0 only.
+#
+#   unified generation (ak-rex/rpi-linux rpi-7.1.y+): per module overlays
+#          "clockworkpi-uconsole-cm3/cm4/cm4s.dtbo" (compatible
+#          "clockwork,cwu50-cm3"), driver reads the panel ID over DSI and runs
+#          the matching init sequence -> TXW500170B0 and TXW500242B0.
+#
+# So the image builder has to do two things: pick a kernel package that can
+# drive the fitted panel, and write the overlay name that this kernel actually
+# ships into /boot/config.txt.
+#
+
+uc_tar() {
+    # use bsdtar when available: it handles *.pkg.tar.zst transparently
+    if command -v bsdtar > /dev/null 2>&1; then
+        bsdtar "$@"
+    else
+        tar "$@"
+    fi
+}
+
+uc_kernel_pkg_member() {
+    # p1: kernel package file, p2: grep -E pattern for the member name
+    local pkg=$1
+    local pattern=$2
+
+    [ -f "${pkg}" ] || return 0
+
+    uc_tar -tf "${pkg}" 2> /dev/null | grep -m1 -E "${pattern}" || :
+}
+
+uc_kernel_pkg_overlay_kind() {
+    # p1: kernel package file
+    # prints one of: clockworkpi, legacy, unknown
+    local pkg=$1
+
+    if [ -n "$(uc_kernel_pkg_member "${pkg}" 'dtb/overlays/clockworkpi-uconsole-cm3\.dtbo$')" ]; then
+        printf "clockworkpi\n"
+    elif [ -n "$(uc_kernel_pkg_member "${pkg}" 'dtb/overlays/uconsole\.dtbo$')" ]; then
+        printf "legacy\n"
+    else
+        printf "unknown\n"
+    fi
+}
+
+uc_kernel_pkg_panel_support() {
+    # p1: kernel package file
+    # prints one of: unified, dual, legacy, unknown
+    local pkg=$1
+    local kind=""
+    local member=""
+
+    kind=$(uc_kernel_pkg_overlay_kind "${pkg}")
+
+    case "${kind}" in
+        clockworkpi)
+            printf "unified\n"
+            return 0
+            ;;
+        legacy)
+            member=$(uc_kernel_pkg_member "${pkg}" 'dtb/overlays/uconsole\.dtbo$')
+            if [ -n "${member}" ] \
+                && uc_tar -xOf "${pkg}" "${member}" 2> /dev/null | grep -aq 'cw,cwu50'; then
+                # 6.12.y style: second init sequence exists, but no CM3 variant
+                printf "dual\n"
+            elif [ -n "${member}" ]; then
+                printf "legacy\n"
+            else
+                printf "unknown\n"
+            fi
+            return 0
+            ;;
+        *)
+            printf "unknown\n"
+            return 0
+            ;;
+    esac
+}
+
+uc_panel_supported_by() {
+    # p1: panel id, p2: driver kind
+    local panel=$1
+    local kind=$2
+
+    case "${panel}:${kind}" in
+        auto:*|*:unknown)   return 0 ;;
+        *:unified)          return 0 ;;
+        txw500170b0:legacy) return 0 ;;
+        txw500170b0:dual)   return 0 ;;
+        *)                  return 1 ;;
+    esac
+}
+
+uc_kernel_pkgs_newest_first() {
+    # print the uConsole kernel packages in pkgs/, newest first
+    local -a pkgs=()
+    local -a sorted=()
+    local index
+
+    shopt -s nullglob
+    pkgs=(pkgs/linux-uconsole-rpi64-*.pkg.tar.zst)
+    shopt -u nullglob
+
+    [ "${#pkgs[@]}" -gt 0 ] || return 0
+
+    mapfile -t sorted < <(printf "%s\n" "${pkgs[@]}" | sort -V)
+
+    for ((index = ${#sorted[@]} - 1; index >= 0; index--)); do
+        printf "%s\n" "${sorted[index]}"
+    done
+}
+
+uc_prepare_kernel_and_panel() {
+    # Resolves UCONSOLE_KERNEL_PKG, validates it against UCONSOLE_PANEL and
+    # exports UCONSOLE_OVERLAY_KIND for the config.txt step.
+    # Returns non-zero when the build should not continue.
+    local panel="${UCONSOLE_PANEL:-auto}"
+    local kind=""
+    local candidate=""
+    local newest=""
+
+    UCONSOLE_OVERLAY_KIND=""
+    UCONSOLE_PANEL_SUPPORT=""
+
+    case "${panel}" in
+        auto|txw500170b0|txw500242b0) ;;
+        *)
+            printf "ERROR: UCONSOLE_PANEL=\"%s\" is unknown.\n" "${panel}"
+            printf "       Use txw500170b0 (TXW500170B0-FPC-01), txw500242b0 (TXW500242B0-FPC-00) or auto.\n"
+            return 1
+            ;;
+    esac
+
+    # 1. resolve the kernel package
+    if [ -z "${UCONSOLE_KERNEL_PKG}" ]; then
+        local -a sorted=()
+        mapfile -t sorted < <(uc_kernel_pkgs_newest_first)
+
+        if [ "${#sorted[@]}" -eq 0 ]; then
+            printf "ERROR: no kernel package found in pkgs/.\n"
+            printf "       Build one with .github/workflows/build-kernel.yml and drop it there,\n"
+            printf "       or set UCONSOLE_KERNEL_PKG to a package file.\n"
+            return 1
+        fi
+
+        for candidate in "${sorted[@]}"; do
+            [ -n "${newest}" ] || newest="${candidate}"
+            if uc_panel_supported_by "${panel}" "$(uc_kernel_pkg_panel_support "${candidate}")"; then
+                UCONSOLE_KERNEL_PKG="${candidate}"
+                break
+            fi
+        done
+
+        if [ -z "${UCONSOLE_KERNEL_PKG}" ]; then
+            # nothing matches, fall back to the newest one and complain below
+            UCONSOLE_KERNEL_PKG="${newest}"
+        fi
+    fi
+
+    if [ ! -f "${UCONSOLE_KERNEL_PKG}" ]; then
+        printf "ERROR: kernel package \"%s\" does not exist.\n" "${UCONSOLE_KERNEL_PKG}"
+        return 1
+    fi
+
+    printf "Kernel package: %s\n" "${UCONSOLE_KERNEL_PKG}"
+
+    # 2. validate it against the panel
+    UCONSOLE_PANEL_SUPPORT=$(uc_kernel_pkg_panel_support "${UCONSOLE_KERNEL_PKG}")
+    UCONSOLE_OVERLAY_KIND=$(uc_kernel_pkg_overlay_kind "${UCONSOLE_KERNEL_PKG}")
+    printf "Panel:          %s (cwu50 driver: %s, overlay set: %s)\n" \
+        "${panel}" "${UCONSOLE_PANEL_SUPPORT}" "${UCONSOLE_OVERLAY_KIND}"
+
+    uc_panel_supported_by "${panel}" "${UCONSOLE_PANEL_SUPPORT}" && return 0
+
+    printf "\n"
+    printf "################################################################\n"
+    printf "# Panel/kernel mismatch\n"
+    printf "################################################################\n"
+    printf "  panel TXW500242B0-FPC-00 (v3) needs the unified cwu50 driver,\n"
+    printf "  but %s\n" "${UCONSOLE_KERNEL_PKG}"
+    printf "  only carries the legacy driver (old TXW500170B0 panel only).\n"
+    printf "\n"
+    printf "  Booting it on a v3 panel gives garbled/snowy output, because the\n"
+    printf "  init sequence is compiled into the kernel module - no config.txt\n"
+    printf "  or overlay knob can fix that.\n"
+    printf "\n"
+    printf "  Fix it by building a new kernel package (GitHub Actions workflow\n"
+    printf "  .github/workflows/build-kernel.yml, branch rpi-7.1.y) and putting\n"
+    printf "  the result into pkgs/. Leave UCONSOLE_KERNEL_PKG empty so the\n"
+    printf "  builder picks the newest package that supports the panel.\n"
+    printf "\n"
+    printf "  If the device really has the old TXW500170B0-FPC-01 panel, set\n"
+    printf "  UCONSOLE_PANEL=\"txw500170b0\" in settings.env instead.\n"
+    printf "################################################################\n"
+
+    if [ "${UCONSOLE_PANEL_CHECK:-1}" = "1" ]; then
+        printf "Refusing to build. Set UCONSOLE_PANEL_CHECK=0 to build anyway.\n"
+        return 1
+    fi
+
+    printf "UCONSOLE_PANEL_CHECK=0, building anyway (screen will be broken).\n"
+    return 0
+}

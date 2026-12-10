@@ -1,0 +1,193 @@
+# Maintainer: uConsole CM3 image builder
+#
+# uConsole (CM3) kernel package, built from ak-rex's Raspberry Pi downstream tree.
+# That tree already carries the uConsole bits (panel driver, backlight, PMU,
+# overlays), so unlike the old patches based packaging there are no patches here.
+#
+# Build it with:
+#     UCONSOLE_KERNEL_BRANCH=rpi-7.1.y makepkg -s --noconfirm
+# or pin a commit:
+#     UCONSOLE_KERNEL_REF=<sha> makepkg -s --noconfirm
+#
+# The panel driver is what makes the new (TXW500242B0-FPC-00) panel work:
+# rpi-7.1.y has the unified cwu50 driver that reads the panel ID over DSI and
+# runs the matching init sequence, plus the per module overlays
+# (clockworkpi-uconsole-cm3 ...).
+
+pkgbase=linux-uconsole-rpi64
+pkgname=${pkgbase}
+pkgver=7.1.y
+pkgrel=1
+
+# kernel tree ref: branch name or commit sha
+_srcbranch="${UCONSOLE_KERNEL_BRANCH:-rpi-7.1.y}"
+_srcref="${UCONSOLE_KERNEL_REF:-${_srcbranch}}"
+_srcname="linux-${_srcref//\//-}"
+
+_desc="uConsole(CM3) kernel package using RPi's fork"
+pkgdesc="The Linux Kernel and modules - ${_desc}"
+arch=('aarch64')
+url="https://github.com/ak-rex/rpi-linux"
+license=('GPL2')
+makedepends=(
+  bc
+  cpio
+  gettext
+  git
+  libelf
+  pahole
+  perl
+  python
+  tar
+  xz
+)
+options=(
+  !debug
+  !strip
+)
+source=("${_srcname}::https://github.com/ak-rex/rpi-linux/archive/${_srcref}.tar.gz"
+        '90-linux-dtbs.hook')
+# the kernel snapshot is a moving branch, the workflow records the sha it built
+sha256sums=('SKIP'
+            'SKIP')
+
+install=${pkgbase}.install
+
+export KBUILD_BUILD_HOST=uconsole
+export KBUILD_BUILD_USER=${pkgbase}
+export KBUILD_BUILD_TIMESTAMP="$(date -Ru${SOURCE_DATE_EPOCH:+d @$SOURCE_DATE_EPOCH})"
+
+_kcfg() {
+  local option=$1
+  local value=$2
+  case "$value" in
+    y)
+      ./scripts/config --enable "$option"
+      ;;
+    n)
+      ./scripts/config --disable "$option"
+      ;;
+    m)
+      ./scripts/config --module "$option"
+      ;;
+    undef)
+      ./scripts/config --undefine "$option"
+      ;;
+    *)
+      ./scripts/config --set-str "$option" "$value"
+      ;;
+  esac
+}
+
+prepare() {
+  cd "${_srcname}"
+
+  # kernel release becomes <version>-<pkgrel>-<pkgname>, e.g. 7.1.0-1-uconsole-rpi64
+  echo "-${pkgrel}" > localversion.10-pkgrel
+  echo "${pkgbase#linux}" > localversion.20-pkgname
+
+  echo "Setting config..."
+  make bcm2711_defconfig
+
+  # uConsole hardware
+  _kcfg INPUT_AXP20X_PEK m
+  _kcfg CHARGER_AXP20X m
+  _kcfg BATTERY_AXP20X m
+  _kcfg AXP20X_POWER m
+  _kcfg MFD_AXP20X m
+  _kcfg MFD_AXP20X_I2C m
+  _kcfg REGULATOR_AXP20X m
+  _kcfg AXP20X_ADC m
+  _kcfg BACKLIGHT_CLASS_DEVICE m
+  _kcfg BACKLIGHT_OCP8178 m
+  # panel driver, the symbol was renamed when the drivers got unified:
+  #   old tree: DRM_PANEL_CLOCKWORK_CWU50 (panel-clockwork-cwu50.o)
+  #   new tree: DRM_PANEL_CWU50 (panel-cwu50.o)
+  _kcfg DRM m
+  _kcfg DRM_MIPI_DSI m
+  _kcfg DRM_PANEL m
+  _kcfg DRM_PANEL_CWU50 m
+  _kcfg DRM_PANEL_CLOCKWORK_CWU50 m
+  # on board audio amplifier switch
+  _kcfg SND_SOC_SIMPLE_AMPLIFIER m
+  _kcfg SND_SOC_SIMPLE_AMPLIFIER_SWITCH m
+
+  # no debug info: keeps the build (and the package) much smaller
+  _kcfg DEBUG_INFO_NONE y
+  _kcfg SECURITY_DMESG_RESTRICT y
+  _kcfg SECURITY_LANDLOCK y
+
+  make olddefconfig
+
+  # make sure the driver really is enabled, otherwise the image boots blind
+  if ! grep -Eq '^CONFIG_DRM_PANEL_(CWU50|CLOCKWORK_CWU50)=m$' .config; then
+    echo "ERROR: CONFIG_DRM_PANEL_CWU50 is not enabled, the uConsole panel would not work" >&2
+    return 1
+  fi
+
+  make -s kernelrelease > version
+  echo "Prepared ${pkgbase} version $(< version) from ${_srcref}"
+}
+
+build() {
+  cd "${_srcname}"
+  make -j"$(nproc)" KERNELRELEASE="$(< version)" Image modules dtbs
+}
+
+package() {
+  pkgdesc="The Linux Kernel and modules - ${_desc}"
+  depends=(
+    coreutils
+    initramfs
+    kmod
+  )
+  optdepends=(
+    'wireless-regdb: to set the correct wireless channels of your country'
+    'linux-firmware: firmware images needed for some devices'
+    'firmware-raspberrypi: firmware images needed for on-board wireless module'
+    'ap6256-firmware: WiFi&BT firmware for the uConsole'
+    'raspberrypi-bootloader: bootloader for RPis'
+    'libgpiod: gpioset, used by the boot GPIO unit'
+  )
+  provides=(
+    KSMBD-MODULE
+    WIREGUARD-MODULE
+  )
+
+  cd "${_srcname}"
+  local kernver="$(< version)"
+  local modulesdir="${pkgdir}/usr/lib/modules/${kernver}"
+
+  echo "Installing boot image..."
+  # systemd expects the kernel here (hibernation support)
+  install -Dm644 "$(make -s image_name)" "${modulesdir}/vmlinuz"
+  # the RPi firmware loads this one, see "kernel=" in /boot/config.txt
+  install -Dm644 "$(make -s image_name)" "${pkgdir}/boot/vmlinuz-${pkgbase}"
+
+  # used by mkinitcpio to name the kernel
+  echo "${pkgbase}" | install -Dm644 /dev/stdin "${modulesdir}/pkgbase"
+
+  echo "Installing modules..."
+  make INSTALL_MOD_PATH="${pkgdir}/usr" INSTALL_MOD_STRIP=1 \
+    DEPMOD=/doesnt/exist modules_install
+
+  echo "Installing dtbs..."
+  make INSTALL_DTBS_PATH="${modulesdir}/dtb" dtbs_install
+
+  rm -f "${modulesdir}/build" "${modulesdir}/source"
+
+  echo "Checking uConsole bits..."
+  if ! compgen -G "${modulesdir}/kernel/drivers/gpu/drm/panel/panel-*cwu50*.ko*" > /dev/null; then
+    echo "ERROR: the uConsole panel driver is not in the package" >&2
+    return 1
+  fi
+  if ! compgen -G "${modulesdir}/dtb/overlays/clockworkpi-uconsole-*.dtbo" > /dev/null; then
+    echo "ERROR: the clockworkpi-uconsole-*.dtbo overlays are not in the package" >&2
+    return 1
+  fi
+
+  sed -e "s|%PKGBASE%|${pkgname}|g" \
+      -e "s|%KERNVER%|${kernver}|g" \
+      ../90-linux-dtbs.hook \
+    | install -Dm644 /dev/stdin "${pkgdir}/usr/share/libalpm/hooks/90-${pkgname}-dtbs.hook"
+}

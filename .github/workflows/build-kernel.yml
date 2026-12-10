@@ -1,0 +1,188 @@
+name: build-kernel
+
+# Builds the uConsole (CM3) kernel package, the one that carries the unified
+# uConsole panel driver (TXW500170B0 *and* TXW500242B0) plus the
+# clockworkpi-uconsole-* overlays.
+#
+# The package is built natively on an ARM runner with the official Arch Linux
+# ARM rootfs, so no cross toolchain and no qemu are involved.
+# NOTE: ubuntu-24.04-arm runners are free for public repositories.
+#
+# Result: linux-uconsole-rpi64-*.pkg.tar.zst as workflow artifact (and attached
+# to the release when run on a tag). Drop it into pkgs/ of the image builder and
+# the builder picks it up automatically.
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: 'ak-rex/rpi-linux branch'
+        required: true
+        default: 'rpi-7.1.y'
+      ref:
+        description: 'commit sha or tag (optional, wins over branch)'
+        required: false
+        default: ''
+      build_image:
+        description: 'Also build the SD card image with the fresh kernel (slow, needs a privileged container)'
+        type: boolean
+        required: false
+        default: false
+  push:
+    branches: [main, master]
+    paths:
+      - 'kernel/**'
+      - '.github/workflows/build-kernel.yml'
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-kernel-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  kernel:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve kernel ref
+        id: ref
+        run: |
+          branch="${{ inputs.branch }}"
+          ref="${{ inputs.ref }}"
+          [ -n "${branch}" ] || branch="rpi-7.1.y"
+          [ -n "${ref}" ] || ref="${branch}"
+          echo "branch=${branch}" >> "${GITHUB_OUTPUT}"
+          echo "ref=${ref}"       >> "${GITHUB_OUTPUT}"
+          echo "Building ak-rex/rpi-linux@${ref} (branch ${branch})"
+
+      - name: Bootstrap Arch Linux ARM rootfs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ca-certificates curl xz-utils
+          curl -fsSL -o /tmp/alarm.tar.gz \
+            http://os.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz
+          sudo mkdir -p /opt/alarm
+          sudo tar -xzf /tmp/alarm.tar.gz -C /opt/alarm
+          sudo cp /etc/resolv.conf /opt/alarm/etc/resolv.conf
+          for d in dev dev/pts proc sys; do
+            sudo mkdir -p "/opt/alarm/${d}"
+            sudo mount --bind "/${d}" "/opt/alarm/${d}"
+          done
+
+      - name: Install build dependencies
+        run: |
+          sudo chroot /opt/alarm /bin/bash -ec '
+            set -x
+            pacman-key --init
+            pacman-key --populate archlinuxarm
+            pacman -Syu --noconfirm --needed \
+              base-devel sudo git libarchive \
+              bc cpio gettext libelf pahole perl python tar xz
+            id -u builder > /dev/null 2>&1 || useradd -m builder
+            echo "builder ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/builder
+          '
+
+      - name: Build kernel package
+        env:
+          BRANCH: ${{ steps.ref.outputs.branch }}
+          REF: ${{ steps.ref.outputs.ref }}
+        run: |
+          set -euo pipefail
+          sudo rm -rf /opt/alarm/home/builder/work
+          sudo mkdir -p /opt/alarm/home/builder/work
+          sudo cp -a . /opt/alarm/home/builder/work/
+          sudo chown -R builder:builder /opt/alarm/home/builder
+
+          sudo tee /opt/alarm/tmp/build-kernel.sh > /dev/null <<EOF
+          #!/bin/bash
+          set -euxo pipefail
+          cd /home/builder/work/kernel
+          export UCONSOLE_KERNEL_BRANCH="${BRANCH}"
+          export UCONSOLE_KERNEL_REF="${REF}"
+          exec su builder -c 'makepkg --syncdeps --noconfirm'
+          EOF
+          sudo chmod 755 /opt/alarm/tmp/build-kernel.sh
+          sudo chroot /opt/alarm /bin/bash /tmp/build-kernel.sh
+
+      - name: Verify package
+        run: |
+          set -euo pipefail
+          sudo chroot /opt/alarm /bin/bash -ec '
+            set -eux
+            cd /home/builder/work/kernel
+            PKG=$(ls -1 ./*.pkg.tar.zst | head -n 1)
+            echo "package: ${PKG}"
+            bsdtar -tf "${PKG}" | grep -q "dtb/overlays/clockworkpi-uconsole-cm3.dtbo"
+            bsdtar -tf "${PKG}" | grep -Eq "kernel/drivers/gpu/drm/panel/panel-cwu50\.ko"
+            dtbo=$(bsdtar -tf "${PKG}" | grep "dtb/overlays/clockworkpi-uconsole-cm3.dtbo")
+            bsdtar -xOf "${PKG}" "${dtbo}" | grep -a -q "clockwork,cwu50-cm3"
+            echo "OK: unified cwu50 driver + clockworkpi-uconsole-cm3 overlay present"
+          '
+          mkdir -p artifacts
+          sudo cp /opt/alarm/home/builder/work/kernel/*.pkg.tar.zst artifacts/
+          sudo chown "$(id -u):$(id -g)" artifacts/*.pkg.tar.zst
+          (cd artifacts && sha256sum ./*.pkg.tar.zst | tee SHA256SUMS)
+
+      - name: Upload kernel package
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-uconsole-rpi64-${{ steps.ref.outputs.branch }}
+          path: artifacts/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          fail_on_unmatched_files: true
+
+  # Optional: build the SD card image using the freshly built kernel.
+  # Needs a privileged container for loop devices, mounts and binfmt (qemu).
+  image:
+    needs: kernel
+    if: ${{ inputs.build_image == true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download kernel package
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-uconsole-rpi64-${{ inputs.branch || 'rpi-7.1.y' }}
+          path: pkgs
+
+      - name: Build image
+        run: |
+          set -euo pipefail
+          ls -l pkgs
+          mkdir -p out
+          # WORKING_DIR of settings.env is /tmp/image-build, keep the result on the host
+          docker run --privileged --rm \
+            -v "${PWD}:/build" \
+            -v "${PWD}/out:/tmp/image-build" \
+            -w /build \
+            archlinux:latest /bin/bash -ec '
+              pacman -Syu --noconfirm --needed \
+                arch-install-scripts parted dosfstools e2fsprogs zstd \
+                qemu-user-static qemu-user-static-binfmt
+              (update-binfmts --enable qemu-aarch64 || true)
+              ./build-image.sh
+            '
+          ls -l out
+
+      - name: Upload image
+        uses: actions/upload-artifact@v4
+        with:
+          name: uconsole-cm3-image
+          path: out/*.img
+          if-no-files-found: warn
+          retention-days: 14

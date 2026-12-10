@@ -9,6 +9,7 @@ set -e
 
 source shlib/misc.lib
 source shlib/image-ops.lib
+source shlib/uconsole.lib
 
 if ! check_is_root; then
     printf "This tool requires root privilege!\n"
@@ -28,7 +29,6 @@ error_handler() {
 	fi
 	exit
 }
-trap error_handler ERR EXIT
 
 BUILDER_CONFIG_FILE=$1
 BUILDER_CONFIG_FILE=${BUILDER_CONFIG_FILE:-settings.env}
@@ -36,6 +36,14 @@ BUILDER_CONFIG_FILE=${BUILDER_CONFIG_FILE:-settings.env}
     printf "Settings(%s) load failed! Exiting!\n" "$BUILDER_CONFIG_FILE"
     exit 1
 }
+
+# pick the kernel package and make sure it can drive the installed panel
+# do this before anything is written to disk, so a mismatch fails fast
+if ! uc_prepare_kernel_and_panel; then
+    exit 1
+fi
+
+trap error_handler ERR EXIT
 
 mkdir -p "${WORKING_DIR}"
 mkdir -p "${WORKING_DIR}/mount_point"
@@ -103,9 +111,53 @@ for entry in "${INSTALL_STATIC_FILES[@]}"; do
     install -Dm"${file_mode}" "${source_file}" "${_MOUNT_POINT}/${dest_location}"
 done
 
+# the unified cwu50 kernel ships one overlay per compute module instead of the
+# single "uconsole" overlay, so config.txt has to use those names
+if [ "${UCONSOLE_OVERLAY_KIND}" = "clockworkpi" ]; then
+    printf "Adapting /boot/config.txt to the clockworkpi-uconsole-* overlays\n"
+    sed -i \
+        -e 's|^dtoverlay=uconsole,cm4,hwi2c|dtoverlay=clockworkpi-uconsole-cm4,cm4,hwi2c|' \
+        -e 's|^dtoverlay=uconsole,hwi2c|dtoverlay=clockworkpi-uconsole-cm4s,hwi2c|' \
+        -e 's|^dtoverlay=uconsole$|dtoverlay=clockworkpi-uconsole-cm3|' \
+        "${_MOUNT_POINT}/boot/config.txt"
+fi
+
+# panel specific config.txt tweaks
+# the v3 panel (TXW500242B0-FPC-00) shares its reset/ID strap with SPI0 CE0
+if [ -n "${PANEL_EXTRA_CONFIG[*]}" ]; then
+    printf "Adding panel config for %s to /boot/config.txt\n" "${UCONSOLE_PANEL}"
+    {
+        printf "\n[all]\n"
+        printf "# uConsole panel: %s\n" "${UCONSOLE_PANEL}"
+        for line in "${PANEL_EXTRA_CONFIG[@]}"; do
+            [ -n "$line" ] || continue
+            printf "%s\n" "$line"
+        done
+    } >> "${_MOUNT_POINT}/boot/config.txt"
+fi
+
 # install offline packages
-if [ 0 -lt "${#INSTALL_EXTRA_PACKAGES[@]}" ]; then
-    pacstrap -G -M -U "${_PACSTRAP_EXTRA_PARAMS[@]}" "${_MOUNT_POINT}" "${INSTALL_EXTRA_PACKAGES[@]}"
+# the kernel package is appended here, it carries the uConsole panel driver
+_EXTRA_PACKAGES=()
+for entry in "${INSTALL_EXTRA_PACKAGES[@]}"; do
+    [ -n "$entry" ] || continue
+    _EXTRA_PACKAGES+=("$entry")
+done
+if [ -n "${UCONSOLE_KERNEL_PKG}" ]; then
+    _KERNEL_ALREADY_LISTED=0
+    for entry in "${_EXTRA_PACKAGES[@]}"; do
+        if [ "$entry" = "${UCONSOLE_KERNEL_PKG}" ]; then
+            _KERNEL_ALREADY_LISTED=1
+            break
+        fi
+    done
+    if [ "$_KERNEL_ALREADY_LISTED" -eq 0 ]; then
+        _EXTRA_PACKAGES+=("${UCONSOLE_KERNEL_PKG}")
+    fi
+fi
+
+if [ 0 -lt "${#_EXTRA_PACKAGES[@]}" ]; then
+    pacstrap -G -M -U "${_PACSTRAP_EXTRA_PARAMS[@]}" "${_MOUNT_POINT}" "${_EXTRA_PACKAGES[@]}"
 fi
 
 # write fstab
@@ -172,6 +224,24 @@ if [ -n "$NEW_PRIV_USER" ]; then
     echo "%wheel ALL=(ALL:ALL) ALL" | install -o root -g root -Dm640 /dev/stdin "${_MOUNT_POINT}/etc/sudoers.d/allow-users-in-wheel"
 fi
 
+# boot time GPIO
+# install a small systemd unit that runs
+#     gpioset -c "${BOOT_GPIO_CHIP}" "${BOOT_GPIO_LINE}"="${BOOT_GPIO_VALUE}"
+# once at boot and keeps the line driven. The unit runs as root, so the "sudo"
+# from the manual command line is not needed inside it.
+if [ "${ENABLE_BOOT_GPIO:-0}" = "1" ]; then
+    check_var_non_empty BOOT_GPIO_CHIP BOOT_GPIO_LINE BOOT_GPIO_VALUE BOOT_GPIO_UNIT
+    printf "Enabling boot GPIO: %s %s=%s\n" "${BOOT_GPIO_CHIP}" "${BOOT_GPIO_LINE}" "${BOOT_GPIO_VALUE}"
+
+    sed -e "s|@GPIO_CHIP@|${BOOT_GPIO_CHIP}|g" \
+        -e "s|@GPIO_LINE@|${BOOT_GPIO_LINE}|g" \
+        -e "s|@GPIO_VALUE@|${BOOT_GPIO_VALUE}|g" \
+        resources/uconsole-gpio-init.service.in \
+        | install -Dm644 /dev/stdin "${_MOUNT_POINT}/etc/systemd/system/${BOOT_GPIO_UNIT}"
+
+    chroot "${_MOUNT_POINT}" systemctl enable "${BOOT_GPIO_UNIT}"
+fi
+
 ###############################################################
 # cleanup 
 ###############################################################
@@ -184,5 +254,13 @@ umount -R "${_MOUNT_POINT}"
 losetup -d "${_LOOP_DEVICE}"
 
 printf "Done! The OS image is %s\n" "$WORKING_DIR/$IMAGE_NAME"
+printf "  privileged user : %s / %s\n" "${NEW_PRIV_USER}" "${NEW_PRIV_USER_PASS}"
+printf "  kernel package  : %s\n" "${UCONSOLE_KERNEL_PKG}"
+printf "  display panel   : %s (driver: %s, overlays: %s)\n" \
+    "${UCONSOLE_PANEL}" "${UCONSOLE_PANEL_SUPPORT}" "${UCONSOLE_OVERLAY_KIND}"
+if [ "${ENABLE_BOOT_GPIO:-0}" = "1" ]; then
+    printf "  boot GPIO       : %s %s=%s (%s)\n" \
+        "${BOOT_GPIO_CHIP}" "${BOOT_GPIO_LINE}" "${BOOT_GPIO_VALUE}" "${BOOT_GPIO_UNIT}"
+fi
 
 exit 0

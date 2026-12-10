@@ -1,0 +1,20 @@
+[Unit]
+Description=uConsole boot GPIO setup (@GPIO_CHIP@ line @GPIO_LINE@ = @GPIO_VALUE@)
+Documentation=man:gpioset(1)
+After=local-fs.target systemd-udevd.service
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=exec
+# libgpiod v2: gpioset requests the line, drives it and then keeps the process
+# alive so the value is held.  That is why this unit stays "active (running)"
+# instead of being a oneshot - a oneshot would release the line on exit and the
+# pin would float back to its default state.
+ExecStart=/usr/bin/gpioset -c @GPIO_CHIP@ @GPIO_LINE@=@GPIO_VALUE@
+# retry in case the gpiochip chardev or the line owner is not ready yet
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

@@ -5,7 +5,7 @@ check_var_non_empty() {
 	do
 		if [ -z "${!v}" ]
 		then
-			printf "$s" "ERROR: Variable $v is empty!\n"
+			printf "%s" "ERROR: Variable $v is empty!\n"
 			return 1
 		fi
 	done
