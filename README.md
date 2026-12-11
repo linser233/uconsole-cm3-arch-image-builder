@@ -1,3 +1,4 @@
+> Chinese README 中文: [README-zhcn.md](./README-zhcn.md)
 # Image scripts
 
 Here is a set of scripts to create a archlinux image for uConsole(CM3/CM4/CM4S) or whatever.
