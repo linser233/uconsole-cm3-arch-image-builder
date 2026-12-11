@@ -128,9 +128,14 @@ Check it on the device with `systemctl status uconsole-gpio-init` and
 ## Things to do after first boot
 
 - Initialize pacman key database
-    - `pacman-key --init && pacman-key --populate archlinux archlinuxarm`
+    - `sudo pacman-key --init && sudo pacman-key --populate archlinux archlinuxarm`
 - Resize the rootfs partition
-    - Detail not covered here. You can use fdisk to resize the partition, and use `resize2fs` to actually expand the partition.
+    - Check current partition layout: `lsblk`
+    - Install parted if missing (on pacman 7.1+ ARM, add `--disable-sandbox`): `sudo pacman -Sy --disable-sandbox parted`
+    - Expand partition 2 to fill remaining disk space: `sudo parted /dev/mmcblk0 resizepart 2 100%`
+    - Re-read partition table: `sudo partprobe /dev/mmcblk0`
+    - Grow the ext4 filesystem online: `sudo resize2fs /dev/mmcblk0p2`
+    - Verify the result: `lsblk` and `df -h`
 - Setup the internet connection
     1. Enable NetworkManager `systemd enable --now NetworkManager`
     1. Connect to WiFi `nmcli device wifi connect [SSID] password [password]`
