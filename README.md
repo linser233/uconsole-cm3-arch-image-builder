@@ -137,8 +137,8 @@ Check it on the device with `systemctl status uconsole-gpio-init` and
     - Grow the ext4 filesystem online: `sudo resize2fs /dev/mmcblk0p2`
     - Verify the result: `lsblk` and `df -h`
 - Setup the internet connection
-    1. Enable NetworkManager `systemd enable --now NetworkManager`
-    1. Connect to WiFi `nmcli device wifi connect [SSID] password [password]`
+    1. Enable NetworkManager `sudo systemd enable --now NetworkManager`
+    1. Connect to WiFi `nmcli device wifi connect [SSID] password [password]` or use the terminal ui config tool `nmtui`
 - Disable pacman sandbox
     1. Backup Original config `sudo cp /etc/pacman.conf /etc/pacman.conf.bak`
     1. Disable it `sudo sed -i '/^\[options\]/a DisableSandbox' /etc/pacman.conf`
