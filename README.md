@@ -143,3 +143,22 @@ Check it on the device with `systemctl status uconsole-gpio-init` and
     - Re-read partition table: `sudo partprobe /dev/mmcblk0`
     - Grow the ext4 filesystem online: `sudo resize2fs /dev/mmcblk0p2`
     - Verify the result: `lsblk` and `df -h`
+
+
+## Adjust the console font size
+
+- Install the Terminus font package
+    - `sudo pacman -S terminus-font`
+- Test different font sizes in a TTY
+    - `setfont ter-122b`
+    - `setfont ter-124b`
+    - `setfont ter-128b`
+    - `setfont ter-132b`
+- Understand the font naming convention
+    - The suffix `b` means **Bold**; use `n` for regular weight (e.g. `ter-128n`, `ter-124n`)
+- Persist the chosen font
+    1. Open the console configuration file: `sudo nano /etc/vconsole.conf`
+    2. Add the selected font to the `FONT` variable at the end of the file, for example:
+        ```conf
+        FONT=ter-128b
+        ```
