@@ -93,16 +93,16 @@ gpioset -c gpiochip0 11=1
 
 - 初始化 pacman 密钥数据库
     - `sudo pacman-key --init && sudo pacman-key --populate archlinux archlinuxarm`
+- 禁用 pacman sandbox
+    1. 备份原始配置 `sudo cp /etc/pacman.conf /etc/pacman.conf.bak`
+    1. 禁用它 `sudo sed -i '/^\[options\]/a DisableSandbox' /etc/pacman.conf`
+- 设置互联网连接
+    1. 启用 NetworkManager `sudo systemctl enable --now NetworkManager`
+    1. 连接 WiFi `nmcli device wifi connect [SSID] password [password]` 或使用终端 UI 配置工具 `nmtui`
 - 调整 rootfs 分区大小
     - 检查当前分区布局：`lsblk`
-    - 如果缺少 parted 则安装（在 pacman 7.1+ ARM 上，添加 `--disable-sandbox`）：`sudo pacman -Sy --disable-sandbox parted`
+    - 安装parted：`sudo pacman -Sy parted`
     - 扩展分区 2 以填满剩余磁盘空间：`sudo parted /dev/mmcblk0 resizepart 2 100%`
     - 重新读取分区表：`sudo partprobe /dev/mmcblk0`
     - 在线扩展 ext4 文件系统：`sudo resize2fs /dev/mmcblk0p2`
     - 验证结果：`lsblk` 和 `df -h`
-- 设置互联网连接
-    1. 启用 NetworkManager `sudo systemctl enable --now NetworkManager`
-    1. 连接 WiFi `nmcli device wifi connect [SSID] password [password]` 或使用终端 UI 配置工具 `nmtui`
-- 禁用 pacman sandbox
-    1. 备份原始配置 `sudo cp /etc/pacman.conf /etc/pacman.conf.bak`
-    1. 禁用它 `sudo sed -i '/^\[options\]/a DisableSandbox' /etc/pacman.conf`
