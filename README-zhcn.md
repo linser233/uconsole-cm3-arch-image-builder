@@ -106,3 +106,21 @@ gpioset -c gpiochip0 11=1
     - 重新读取分区表：`sudo partprobe /dev/mmcblk0`
     - 在线扩展 ext4 文件系统：`sudo resize2fs /dev/mmcblk0p2`
     - 验证结果：`lsblk` 和 `df -h`
+
+## 调整控制台字体大小
+
+- 安装 Terminus 字体包
+    - `sudo pacman -S terminus-font`
+- 在 TTY 中测试不同字体大小
+    - `setfont ter-122b`
+    - `setfont ter-124b`
+    - `setfont ter-128b`
+    - `setfont ter-132b`
+- 理解字体命名约定
+    - 后缀 `b` 表示**粗体**；使用 `n` 表示常规字重（例如 `ter-128n`、`ter-124n`）
+- 持久化所选字体
+    1. 打开控制台配置文件：`sudo nano /etc/vconsole.conf`
+    2. 在文件末尾的 `FONT` 变量中添加所选字体，例如：
+        ```conf
+        FONT=ter-128b
+        ```
