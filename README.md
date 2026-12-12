@@ -130,16 +130,16 @@ Check it on the device with `systemctl status uconsole-gpio-init` and
 
 - Initialize pacman key database
     - `sudo pacman-key --init && sudo pacman-key --populate archlinux archlinuxarm`
+- Disable pacman sandbox
+    1. Backup Original config `sudo cp /etc/pacman.conf /etc/pacman.conf.bak`
+    1. Disable it `sudo sed -i '/^\[options\]/a DisableSandbox' /etc/pacman.conf`
+- Setup the internet connection
+    1. Enable NetworkManager `sudo systemd enable --now NetworkManager`
+    1. Connect to WiFi `nmcli device wifi connect [SSID] password [password]` or use the terminal ui config tool `nmtui`
 - Resize the rootfs partition
     - Check current partition layout: `lsblk`
-    - Install parted if missing (on pacman 7.1+ ARM, add `--disable-sandbox`): `sudo pacman -Sy --disable-sandbox parted`
+    - Install parted: `sudo pacman -Sy parted`
     - Expand partition 2 to fill remaining disk space: `sudo parted /dev/mmcblk0 resizepart 2 100%`
     - Re-read partition table: `sudo partprobe /dev/mmcblk0`
     - Grow the ext4 filesystem online: `sudo resize2fs /dev/mmcblk0p2`
     - Verify the result: `lsblk` and `df -h`
-- Setup the internet connection
-    1. Enable NetworkManager `sudo systemd enable --now NetworkManager`
-    1. Connect to WiFi `nmcli device wifi connect [SSID] password [password]` or use the terminal ui config tool `nmtui`
-- Disable pacman sandbox
-    1. Backup Original config `sudo cp /etc/pacman.conf /etc/pacman.conf.bak`
-    1. Disable it `sudo sed -i '/^\[options\]/a DisableSandbox' /etc/pacman.conf`
